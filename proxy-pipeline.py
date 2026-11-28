@@ -283,6 +283,23 @@ def set_remark(uri: str, new_remark: str, protocol: str) -> str:
     return f"{base}#{quote(new_remark, safe='')}"
 
 
+def canonical_uri(uri: str, p: dict) -> str:
+    """Normalize a config URI before writing it to an output file.
+
+    vmess share links must be strict base64 of the JSON payload with NO
+    trailing '#fragment' — the remark belongs in the JSON 'ps' field.
+    Some sources append '#remark' after the b64, producing links that
+    strict clients reject (the base64 decode either fails or truncates).
+
+    set_remark() re-emits the canonical vmess form (fragment stripped,
+    'ps' preserved). URL-style protocols (vless/trojan/ss) use '#remark'
+    as their standard carrier, so they are returned untouched.
+    """
+    if p.get("protocol") == "vmess":
+        return set_remark(uri, p.get("remark") or "", "vmess")
+    return uri
+
+
 def gemini_tag(res: SiteResult) -> str:
     if res.ok:
         return "GEMINI"
@@ -1279,7 +1296,7 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
         log("[Step 1]   Skipped: " + ", ".join(f"{k}={v}" for k, v in skipped.most_common()))
     if any("(parse failed)" in k for k in skipped):
         log(f"[Step 1]   Parse-failure samples: {LOG_DIR / 'parse_failed.txt'}")
-    _write(ALIVE_DIR / "all.txt", [u for u, _ in unique])
+    _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in unique])
     log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
 
     if failures:
@@ -1303,7 +1320,7 @@ def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
         log(f"[Step 1]   Skipped: " + ", ".join(f"{k}={v}" for k, v in skipped.most_common()))
     if any("(parse failed)" in k for k in skipped):
         log(f"[Step 1]   Parse-failure samples: {LOG_DIR / 'parse_failed.txt'}")
-    _write(ALIVE_DIR / "all.txt", [u for u, _ in configs])
+    _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in configs])
     log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
     SUMMARY["source"] = {"custom_file": str(path), "raw": len(configs),
                          "unique": len(configs), "failed_urls": 0,
@@ -1370,8 +1387,11 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     if do_endpoint:
                         if outcome.alive:
                             passed += 1
-                            passed_pairs.append((uri, p))
-                            ww.write(uri)
+                            # Emit vmess share links in strict
+                            # 'vmess://<base64(JSON)>' form: no '#fragment'.
+                            out_uri = canonical_uri(uri, p)
+                            passed_pairs.append((out_uri, p))
+                            ww.write(out_uri)
                         else:
                             failed += 1
                     if (do_enrich and outcome.enrich is not None
