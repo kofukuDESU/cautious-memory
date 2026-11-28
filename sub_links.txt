@@ -1,6 +1,7 @@
 # Proxy sources — one URL per line.
 # Lines starting with # are ignored. Blank lines are ignored. Duplicates collapsed.
 
+https://raw.githubusercontent.com/kofukuDESU/cautious-memory/refs/heads/main/custom.txt
 https://raw.githubusercontent.com/Surfboardv2ray/Proxy-sorter/refs/heads/main/input/proxies.txt
 https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/refs/heads/main/all_configs.txt
 https://raw.githubusercontent.com/mhcfpTopic/config/main/xray_final.txt
