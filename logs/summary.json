@@ -5,45 +5,82 @@
     3
   ],
   "source": {
-    "urls": 39,
+    "urls": 40,
     "failed_urls": 1,
-    "raw": 77239,
-    "unique": 41754,
+    "raw": 90054,
+    "unique": 60089,
     "skipped": {
-      "vmess (parse failed)": 24,
-      "ss (parse failed)": 596,
-      "trojan (parse failed)": 2,
-      "hysteria2": 1136,
-      "hy2": 317,
-      "hysteria": 23,
-      "ssr": 76,
-      "tuic": 9
+      "vless (parse failed)": 30,
+      "vmess (parse failed)": 36,
+      "ss (parse failed)": 709,
+      "trojan (parse failed)": 8,
+      "hysteria (retained, not testable)": 13,
+      "anytls (retained, not testable)": 9,
+      "hysteria2 (retained, not testable)": 12,
+      "ssr (retained, not testable)": 77,
+      "tuic (retained, not testable)": 9
     }
   },
   "xray": "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64)",
   "endpoint": {
-    "pass": 2810,
-    "fail": 14357,
-    "unsupported": 268,
-    "skipped": 24319
+    "pass": 1322,
+    "fail": 13117,
+    "unsupported": 18328,
+    "skipped": 27322,
+    "reasons": {
+      "UNSUPPORTED_VMESS_JSON_FIELD": 5301,
+      "UNSUPPORTED_HEADER_TYPE": 129,
+      "UNSUPPORTED_OR_REPEATED_QUERY_FIELD": 10294,
+      "INSECURE_NOT_ALLOWED": 1903,
+      "INVALID_XHTTP_EXTRA": 12,
+      "INVALID_CONFIG": 63,
+      "INVALID_REALITY": 181,
+      "UNSUPPORTED_SECURITY": 146,
+      "UNSUPPORTED_TRANSPORT_EXTRA": 125,
+      "UNSUPPORTED_TRANSPORT": 24,
+      "UNSUPPORTED_SS_PLUGIN": 30,
+      "UNSUPPORTED_PROTOCOL_OR_FORMAT": 120,
+      "CORE_CONFIG_REJECTED": 1607,
+      "ENDPOINT_FAILED": 11510,
+      "PASS": 1322,
+      "SKIPPED": 27322
+    }
   },
   "speed": {
-    "tested": 2810,
-    "complete": 1857,
-    "no_data": 603,
-    "avg_kbps": 132.0,
-    "median_kbps": 94.6,
-    "max_kbps": 1465.2
+    "tested": 1322,
+    "complete": 860,
+    "no_data": 341,
+    "avg_kbps": 120.1,
+    "median_kbps": 95.4,
+    "max_kbps": 2052.3
   },
   "enrich": {
     "gemini": {
-      "GEMINI": 2167,
+      "GEMINI": 1010,
       "NOGEMINI": 0,
-      "GEMERR": 643
+      "GEMERR": 311
     },
     "dead": 0,
-    "skipped": 24319
+    "skipped": 27322,
+    "reasons": {
+      "UNSUPPORTED_VMESS_JSON_FIELD": 5301,
+      "UNSUPPORTED_HEADER_TYPE": 129,
+      "UNSUPPORTED_OR_REPEATED_QUERY_FIELD": 10294,
+      "INSECURE_NOT_ALLOWED": 1903,
+      "INVALID_XHTTP_EXTRA": 12,
+      "INVALID_CONFIG": 63,
+      "INVALID_REALITY": 181,
+      "UNSUPPORTED_SECURITY": 146,
+      "UNSUPPORTED_TRANSPORT_EXTRA": 125,
+      "UNSUPPORTED_TRANSPORT": 24,
+      "UNSUPPORTED_SS_PLUGIN": 30,
+      "UNSUPPORTED_PROTOCOL_OR_FORMAT": 120,
+      "CORE_CONFIG_REJECTED": 1607,
+      "ENDPOINT_FAILED": 11510,
+      "PASS": 1322,
+      "SKIPPED": 27322
+    }
   },
-  "duration_s": 4544.9,
-  "timestamp_utc": "2026-11-28T14:35:08+00:00"
+  "duration_s": 4502.9,
+  "timestamp_utc": "2026-11-29T14:51:20+00:00"
 }
