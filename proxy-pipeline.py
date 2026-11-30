@@ -108,9 +108,9 @@ TEST_WORKERS = 40                # concurrent test workers (steps 2 and 3)
 # ---- Download speed probe (part of step 2, NOT a separate step) ----
 # Runs on the SAME xray session and SAME worker pool as the endpoint test,
 # immediately after a config passes its endpoint probe.
-SPEED_TEST_BYTES = 100_000        # 100 KB payload
+SPEED_TEST_BYTES = 500_000        # 500 KB payload
 SPEED_TEST_URL = f"https://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}"
-SPEED_TIMEOUT = 3.0               # target seconds; requests cannot enforce a hard wall-clock cap
+SPEED_TIMEOUT = 2.0               # target seconds; requests cannot enforce a hard wall-clock cap
 SPEED_CHUNK = 4096                # small chunks so the 3 s measurement target stays close
 
 # ---- Gemini check ----
