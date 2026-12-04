@@ -34,7 +34,7 @@ jobs:
         run: |
           python proxy-pipeline.py \
             --steps "${{ github.event.inputs.steps || '1+2+3' }}" \
-            --time-budget 75
+            --time-budget 150
 
       - name: Upload diagnostics
         if: always()
