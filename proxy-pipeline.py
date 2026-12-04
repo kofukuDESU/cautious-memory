@@ -464,6 +464,18 @@ def _truth(value) -> bool:
     return str(value).lower() in ("1", "true", "yes")
 
 
+# FIX: coerce any JSON value (str / int / bool / list / None) to a string.
+# vmess JSON payloads can carry non-string values for fields such as "sni",
+# "host", "tls" or "path"; without this they reached fingerprint() and
+# crashed with AttributeError on .lower() / unhashable values.
+def _as_str(value) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return str(value)
+
+
 def normalize_params(raw: dict) -> tuple[dict, set[str]]:
     """Map aliases onto canonical names; drop metadata instead of failing.
 
@@ -526,21 +538,38 @@ def parse_vmess(uri: str) -> dict | None:
                  "serviceName", "mode", "authority", "allowinsecure", "allowInsecure",
                  "pbk", "sid", "spx", "extra"}
         dropped = {k.lower() for k in data.keys()} - {k.lower() for k in known}
-        return {"protocol": "vmess", "address": data.get("add") or data.get("address") or "",
-                "port": _safe_int(data.get("port")), "uuid": data.get("id") or "",
-                "alterId": _safe_int(data.get("aid")), "security": data.get("scy") or "auto",
-                "network": network, "headerType": data.get("type") or "", "host": data.get("host") or "",
-                "path": data.get("path") or "/", "tls": data.get("tls") or "", "sni": data.get("sni") or "",
-                "alpn": alpn, "fp": data.get("fp") or "",
-                "remark": unquote(fragment) if fragment else data.get("ps") or "",
-                "serviceName": data.get("serviceName") or data.get("servicename")
-                               or (data.get("path") if network.lower() == "grpc" else "") or "",
-                "mode": data.get("mode") or ("multi" if network.lower() == "grpc"
-                                             and data.get("type") == "multi" else ""),
-                "authority": data.get("authority") or "",
-                "allowInsecure": _truth(data.get("allowInsecure") or data.get("allowinsecure")),
-                "pbk": data.get("pbk") or "", "sid": data.get("sid") or "", "spx": data.get("spx") or "",
-                "extra": data.get("extra"), "_format": "json", "_json": data,
+        # FIX: every field goes through _as_str() (or _safe_int()) so that a
+        # malformed payload such as {"sni": 123, "host": ["a"], "tls": true}
+        # cannot raise AttributeError later in fingerprint() / build_stream().
+        return {"protocol": "vmess",
+                "address": _as_str(data.get("add") or data.get("address")),
+                "port": _safe_int(data.get("port")),
+                "uuid": _as_str(data.get("id")),
+                "alterId": _safe_int(data.get("aid")),
+                "security": _as_str(data.get("scy") or "auto"),
+                "network": network,
+                "headerType": _as_str(data.get("type")),
+                "host": _as_str(data.get("host")),
+                "path": _as_str(data.get("path") or "/"),
+                "tls": _as_str(data.get("tls")),
+                "sni": _as_str(data.get("sni")),
+                "alpn": alpn,
+                "fp": _as_str(data.get("fp")),
+                "remark": unquote(fragment) if fragment else _as_str(data.get("ps")),
+                "serviceName": _as_str(
+                    data.get("serviceName") or data.get("servicename")
+                    or (data.get("path") if network.lower() == "grpc" else "")),
+                "mode": _as_str(
+                    data.get("mode") or ("multi" if network.lower() == "grpc"
+                                         and data.get("type") == "multi" else "")),
+                "authority": _as_str(data.get("authority")),
+                "allowInsecure": _truth(data.get("allowInsecure")
+                                        or data.get("allowinsecure")),
+                "pbk": _as_str(data.get("pbk")),
+                "sid": _as_str(data.get("sid")),
+                "spx": _as_str(data.get("spx")),
+                "extra": data.get("extra"),
+                "_format": "json", "_json": data,
                 "_external_query": query if sep else "", "_dropped": dropped}
     if "@" in payload:
         p = parse_url_style(uri, "vmess")
@@ -735,30 +764,35 @@ def fingerprint(p: dict, uri: str = "") -> tuple:
     """Identity of the *connection*, not of the label.
 
     The same node published twice under different names, or in a different
-    encoding, is one node: it is tested once and written once."""
+    encoding, is one node: it is tested once and written once.
+
+    FIX: every field is coerced to str() before comparison. This function runs
+    OUTSIDE parse_config's exception handling, so a non-string value from a
+    malformed vmess JSON payload (e.g. "sni": 123, "host": ["a"]) would
+    otherwise crash the whole pipeline with an unhelpful AttributeError."""
     if p.get("_opaque"):
         base = uri.partition("#")[0]
         return ("opaque", base)
-    auth = p.get("uuid") or p.get("password") or ""
+    auth = _as_str(p.get("uuid") or p.get("password") or "")
     return (
-        p.get("protocol", ""),
-        (p.get("address") or "").lower(),
-        str(p.get("port") or ""),
+        _as_str(p.get("protocol", "")),
+        _as_str(p.get("address") or "").lower(),
+        _as_str(p.get("port") or ""),
         _sha(auth)[:16] if auth else "",
-        (p.get("network") or "tcp").lower(),
-        (p.get("tls") or "none").lower(),
-        (p.get("sni") or "").lower(),
-        (p.get("host") or "").lower(),
-        p.get("path") or "",
-        p.get("serviceName") or "",
-        p.get("method") or "",
-        str(p.get("alterId") or 0),
-        p.get("security") or "",
-        p.get("flow") or "",
-        p.get("encryption") or "",
-        p.get("headerType") or "",
-        p.get("mode") or "",
-        p.get("authority") or "",
+        _as_str(p.get("network") or "tcp").lower(),
+        _as_str(p.get("tls") or "none").lower(),
+        _as_str(p.get("sni") or "").lower(),
+        _as_str(p.get("host") or "").lower(),
+        _as_str(p.get("path") or ""),
+        _as_str(p.get("serviceName") or ""),
+        _as_str(p.get("method") or ""),
+        _as_str(p.get("alterId") or 0),
+        _as_str(p.get("security") or ""),
+        _as_str(p.get("flow") or ""),
+        _as_str(p.get("encryption") or ""),
+        _as_str(p.get("headerType") or ""),
+        _as_str(p.get("mode") or ""),
+        _as_str(p.get("authority") or ""),
     )
 
 
@@ -2468,6 +2502,22 @@ def run_self_test() -> int:
     p = parse_config("vmess://not-base64!!")
     check("bad vmess rejected", p is None)
 
+    # FIX: a vmess JSON with non-string "sni"/"host"/"tls" must not crash the
+    # pipeline (previously raised AttributeError inside fingerprint()).
+    bad = base64.b64encode(json.dumps({
+        "v": "2", "ps": "t", "add": "example.com", "port": 443,
+        "id": "11111111-2222-3333-4444-555555555555", "aid": 0, "net": "ws",
+        "host": ["a", "b"], "path": 123, "tls": True, "sni": 42,
+    }).encode()).decode()
+    p = parse_config(f"vmess://{bad}")
+    check("vmess non-string fields survive parse", p is not None)
+    try:
+        if p is not None:
+            fingerprint(p)
+        check("vmess non-string fields survive fingerprint", True)
+    except Exception:
+        check("vmess non-string fields survive fingerprint", False)
+
     uris = extract_configs("see vmess://abc.def.ghi?x=1, and ss://zzz. Also ss://yyy.")
     check("trailing punctuation stripped",
           all(not u.endswith(".") and not u.endswith(",") for u in uris))
@@ -2557,10 +2607,13 @@ def main() -> int:
         log("Stopped by user.")
         return 130
     except Exception as e:
+        import traceback
         ensure_dirs()
         fatal_log = LOG_DIR / "fatal.txt"
-        fatal_log.write_text(type(e).__name__ + "\n", encoding="utf-8")
-        log(f"Fatal error: {type(e).__name__}")
+        # FIX: write the full traceback (not just the exception type name) so
+        # the next run actually tells us what happened.
+        fatal_log.write_text(traceback.format_exc(), encoding="utf-8")
+        log(f"Fatal error: {type(e).__name__}: {e}")
         log(f"Traceback logged to: {fatal_log}")
         return 1
 
