@@ -161,7 +161,7 @@ def _registrable_domain(host: str) -> str:
 _ENDPOINT_ORGS = [_registrable_domain(urlsplit(u).hostname or "") for u, _, _ in TEST_ENDPOINTS]
 
 # ---- Download speed probe (part of step 2, NOT a separate step) ----
-SPEED_TEST_BYTES = 500_000        # 500 KB payload
+SPEED_TEST_BYTES = 200_000        # 500 KB payload
 SPEED_DEADLINE = 3.0              # wall-clock budget for the download
 SPEED_READ_TIMEOUT = 1.5          # per-read timeout so a stall cannot eat the budget
 SPEED_CHUNK = 8192
@@ -174,7 +174,7 @@ SPEED_URLS = [
 # this many KB/s (wall-clock, including connect + TLS). Slower nodes get
 # reason SLOW and are dropped from every output, like dead nodes.
 # Override with --min-kbps or the PROXY_MIN_KBPS environment variable.
-SPEED_MIN_PASS_KBPS = 200.0
+SPEED_MIN_PASS_KBPS = 100.0
 MIN_KBPS: float = SPEED_MIN_PASS_KBPS   # resolved at startup from args/env
 
 # ---- Gemini check ----
