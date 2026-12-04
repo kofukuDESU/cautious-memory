@@ -174,7 +174,7 @@ SPEED_URLS = [
 # this many KB/s (wall-clock, including connect + TLS). Slower nodes get
 # reason SLOW and are dropped from every output, like dead nodes.
 # Override with --min-kbps or the PROXY_MIN_KBPS environment variable.
-SPEED_MIN_PASS_KBPS = 100.0
+SPEED_MIN_PASS_KBPS = 50.0
 MIN_KBPS: float = SPEED_MIN_PASS_KBPS   # resolved at startup from args/env
 
 # ---- Gemini check ----
