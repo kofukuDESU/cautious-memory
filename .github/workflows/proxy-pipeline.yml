@@ -2,19 +2,39 @@ name: proxy-pipeline
 
 on:
   schedule:
-    - cron: "22 16 * * *"      
+    - cron: '22 16 * * *'
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps (1 / 1+2 / 1+2+3)"
-        default: "1+2+3"
+        description: 'Steps: 1, 1+2, or 1+2+3'
+        default: '1+2+3'
+      custom_file:
+        description: 'Optional repository file (e.g. known_working.txt or ALIVE/all.txt)'
+        default: ''
+      limit:
+        description: 'Test at most N configs; 0 = all'
+        type: number
+        default: 0
+      batch_count:
+        description: 'Number of partitions (use a fixed input snapshot)'
+        type: number
+        default: 1
+      batch_index:
+        description: 'Zero-based partition index'
+        type: number
+        default: 0
+      socks_impl:
+        description: 'SOCKS transport'
+        type: choice
+        options: [pysocks, builtin]
+        default: pysocks
 
 permissions:
   contents: write
 
 concurrency:
   group: proxy-pipeline
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -22,49 +42,66 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
+          python-version: '3.12'
       - name: Install dependencies
-        run: python -m pip install "requests[socks]"
-
+        run: python -m pip install 'requests[socks]'
+      - name: Offline regression tests
+        run: python test_pipeline_fixed.py
       - name: Run pipeline
+        id: pipeline
+        env:
+          STEPS: ${{ inputs.steps || '1+2+3' }}
+          CUSTOM_FILE: ${{ inputs.custom_file || '' }}
+          LIMIT: ${{ inputs.limit || 0 }}
+          BATCH_COUNT: ${{ inputs.batch_count || 1 }}
+          BATCH_INDEX: ${{ inputs.batch_index || 0 }}
+          SOCKS_IMPL: ${{ inputs.socks_impl || 'pysocks' }}
+        shell: bash
         run: |
-          python proxy-pipeline.py \
-            --steps "${{ github.event.inputs.steps || '1+2+3' }}" \
-            --time-budget 150
-
-      - name: Upload diagnostics
+          args=(--steps "$STEPS" --time-budget 80 --socks-impl "$SOCKS_IMPL" --limit "$LIMIT" --batch-count "$BATCH_COUNT" --batch-index "$BATCH_INDEX")
+          if [[ -n "$CUSTOM_FILE" ]]; then
+            args+=(--custom-file "$CUSTOM_FILE")
+          fi
+          set +e
+          python proxy-pipeline.py "${args[@]}"
+          status=$?
+          set -e
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == 2 ]]; then
+            echo '::warning::Partial or zero-result scan. Previous published outputs will not be replaced. Inspect artifacts.'
+            exit 0
+          fi
+          if [[ "$status" != 0 ]]; then exit "$status"; fi
+          # A custom/control run must not publish over the regular subscription.
+          if [[ -z "$CUSTOM_FILE" && "$LIMIT" == 0 && "$BATCH_COUNT" == 1 ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload diagnostics and partial results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pipeline-logs
-          path: logs/
+          name: pipeline-results
+          path: |
+            logs/
+            ALIVE/*.partial.txt
+            ALIVE/all.txt
+            ALIVE/working.txt
+            ALIVE/enriched.txt
           retention-days: 7
-
-      - name: Commit and push outputs
+          if-no-files-found: warn
+      - name: Commit and push complete outputs
+        if: success() && steps.pipeline.outputs.publish == 'true'
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No output changes."
-            exit 0
-          fi
-          git commit -m "chore: refresh proxy outputs [skip ci]"
-      
-          for attempt in 1 2 3 4 5; do
-            git fetch origin main
-            git rebase -X theirs origin/main
-            if git push origin HEAD:main; then
-              echo "Pushed successfully."
-              exit 0
-            fi
-            echo "Push rejected (attempt $attempt), retrying..."
-            sleep $((attempt * 3))
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Only stage intended output files, not binaries, temp files or diagnostic secrets.
+          git add -- ALIVE/all.txt
+          for file in ALIVE/working.txt ALIVE/enriched.txt; do
+            if [[ -f "$file" ]]; then git add -- "$file"; fi
           done
-          echo "Failed to push after 5 attempts."
-          exit 1
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'chore: refresh proxy outputs [skip ci]'
+          git push origin HEAD:main
