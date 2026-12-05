@@ -1,233 +1,348 @@
-# Proxy Pipeline
+# proxy-scanner
 
-Automated proxy-config collector, tester, and labeler. Fetches subscription links,
-tests every node through a real **Xray-core** session, and annotates the survivors
-with exit country and Gemini availability. Built to run unattended on **GitHub
-Actions** and commit fresh lists back to the repo.
+**Evidence-based proxy config scanner.** Fetch subscriptions → test each node through a real
+[Xray](https://github.com/XTLS/Xray-core) session → keep only what provably works → tag with geolocation.
+
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Xray](https://img.shields.io/badge/xray-v26.11.9-orange)
+![Retries](https://img.shields.io/badge/retries-none-critical)
+![Speed gate](https://img.shields.io/badge/speed%20gate-100%20KB%20%E2%89%A4%203s-success)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
+<!-- CI badge (enable after first run):
+![scan](https://github.com/kofukuDESU/proxy-scanner/actions/workflows/scan.yml/badge.svg)
+-->
+
+> **Design motto: no retries, no guesswork — evidence, or it's dead.**
+> One Xray start attempt, one endpoint pass, one speed probe, one node attempt.
+> A node that answers but crawls is `SLOW`, never "working".
 
 ---
 
-## How it works
+## Features
 
+- **Real tunnel testing** — every config runs through an actual Xray SOCKS5 session (built-in pure-Python SOCKS5 client; no PySocks required).
+- **Corroborated endpoints** — a node is alive only when **≥2 distinct probe URLs from ≥2 independent providers** return their *exact* expected response. A single lucky `204` from a captive portal or DNS hijacker is not enough.
+- **Honest speed gate** — the full **100 KB** probe must arrive within **3 s** wall clock (single download, no mirror fallback). Raw KB/s is logged, not gated.
+- **Exit-IP transparency check** — a node whose exit IP equals your own is not tunnelling anything → dropped.
+- **Geo-only enrichment** — country code + flag in the remark. No site/Gemini checks.
+- **Robust parsing** — query aliases (`publicKey→pbk`, `shortId→sid`, …), tolerant of unknown/duplicate params, base64/URI sanitization, connection-fingerprint dedupe (label-independent).
+- **CI-friendly** — non-interactive, auto-installs Xray (SHA256-verified), `--time-budget` graceful stop, `logs/summary.json` + `$GITHUB_STEP_SUMMARY` report.
+
+---
+
+## Pipeline
+
+```mermaid
+flowchart TD
+    subgraph S1["Step 1 · Source"]
+        A["sub_links.txt<br/>(subscription URLs + inline links)"] --> B["fetch once / read file"]
+        B --> C["normalize + base64 decode"]
+        C --> D["parse + fingerprint dedupe"]
+        D --> ALL["ALIVE/all.txt"]
+    end
+
+    subgraph S2["Step 2 · Endpoint + Speed"]
+        E["Xray session<br/>(1 start attempt)"] --> F["endpoint corroboration<br/>2 endpoints / 2 providers"]
+        F --> G["exit-IP trace +<br/>transparency check"]
+        G --> H["100 KB probe ≤ 3 s<br/>(single download)"]
+        H --> WORK["ALIVE/working.txt"]
+    end
+
+    subgraph S3["Step 3 · Geo enrich"]
+        I["country from trace<br/>(fallback: ipinfo / country.is)"] --> ENR["ALIVE/enriched.txt<br/>🇩🇪-DE-001-1234KB"]
+    end
+
+    D --> E
+    H --> I
+    F -. "fail" .-> LOG["logs/endpoint_checks.txt"]
+    H -. "slow" .-> LOG
+    G -. "transparent" .-> LOG
 ```
-sub_links.txt ──► [1] Fetch + normalize + dedupe ──► ALIVE/all.txt
-                          │
-                  [2] Endpoint test (xray + HTTPS probes) ──► ALIVE/working.txt
-                          │
-                  [3] Enrich (Gemini + Geo) ──► ALIVE/enriched.txt
+
+Steps are combinable: `1`, `1+2`, `1+2+3`. In **enrich-only** mode (`1+3`) the endpoint check still runs to mark dead nodes as `DEAD`.
+
+---
+
+## How a node earns `PASS`
+
+Three gates, all on **one** Xray session:
+
+1. **Endpoint corroboration** (single pass, no retries)
+2. **Exit IP ≠ your own exit IP**
+3. **Full 100 KB downloaded within 3 s**
+
+### Endpoint decision logic
+
+```mermaid
+flowchart TD
+    S["probe through the node's SOCKS5 session"] --> P0["1 · Cloudflare generate_204"]
+    P0 --> P1["2 · gstatic (www) generate_204"]
+    P1 --> C1{"≥2 endpoints OK<br/>AND ≥2 providers?"}
+    C1 -- yes --> PASS["PASS → trace + speed gate"]
+    C1 -- no --> P2["3 · gstatic (connectivitycheck) generate_204"]
+    P2 --> C2{"rule met?"}
+    C2 -- yes --> PASS
+    C2 -- no --> P3["4 · Apple hotspot-detect (200 + 'success')"]
+    P3 --> C3{"rule met?"}
+    C3 -- yes --> PASS
+    C3 -- no --> FAIL["ENDPOINT_FAILED → dead"]
 ```
 
-- Every config gets its **own isolated xray process** (local SOCKS5 inbound, `socks5h`
-  remote DNS — no local DNS leaks).
-- When steps **2+3** run together, they share **one xray session per config**.
-- A node is *alive* if **any** probe returns its expected response
-  (`204` from Cloudflare/gstatic `generate_204`, or Apple's `Success` page),
-  with one full retry round and realistic `(3s, 5s)` timeouts.
-- Results are written incrementally — a crashed or time-budgeted run still leaves
-  usable partial lists.
+Each probe counts **only** on its exact expected response (`204` with an *empty* body; Apple `200` containing `success`). The loop **exits early** as soon as the rule is satisfied, so a healthy node usually hits just 2 URLs. Whole stage is capped at `ENDPOINT_BUDGET = 25 s`.
 
-## Output labels
+| # | Probe | Expect | Provider |
+|---|-------|--------|----------|
+| 1 | `cp.cloudflare.com/generate_204` | 204, empty | `cloudflare.com` |
+| 2 | `www.gstatic.com/generate_204` | 204, empty | `gstatic.com` |
+| 3 | `connectivitycheck.gstatic.com/generate_204` | 204, empty | `gstatic.com` |
+| 4 | `captive.apple.com/hotspot-detect.html` | 200 + `success` | `apple.com` |
 
-`ALIVE/enriched.txt` contains the same share links with rewritten remarks:
+> ⚠️ Probes 2 and 3 are the **same provider** (Google). `gstatic + gstatic` alone does **not** satisfy the cross-provider rule — one intercepted POP can't fake two independent organizations.
 
+### Speed gate
+
+- One request: `https://speed.cloudflare.com/__down?bytes=100000`
+- **PASS ⇔ `received ≥ 100 000 B` AND `elapsed ≤ 3.0 s`.**
+- No KB/s threshold, no second mirror, no retry. KB/s / TTFB / throughput are recorded for the logs only.
+
+---
+
+## Verdicts
+
+```mermaid
+flowchart TD
+    T["config"] --> V{"parseable?"}
+    V -- no --> PF["parse_failed.txt"]
+    V -- yes --> SUP{"testable scheme / format?"}
+    SUP -- no --> UNS["unsupported<br/>(kept in all.txt)"]
+    SUP -- yes --> X{"Xray starts +<br/>config accepted?"}
+    X -- no --> ST["STARTUP_FAILED /<br/>CORE_CONFIG_REJECTED"]
+    X -- yes --> EP{"endpoint rule met?"}
+    EP -- no --> DF["ENDPOINT_FAILED"]
+    EP -- yes --> TR{"exit IP == local IP?"}
+    TR -- yes --> TE["TRANSPARENT_EGRESS"]
+    TR -- no --> SP{"100 KB ≤ 3 s?"}
+    SP -- no --> SL["SLOW"]
+    SP -- yes --> OK["PASS → working.txt"]
 ```
-🇩🇪-DE-GEMINI-042
-🇳🇱-NL-NOGEMINI-107
-🇺🇸-US-GEMERR-013
-DEAD-055
+
+| Reason | Meaning | Counted as |
+|--------|---------|-----------|
+| `PASS` | All three gates satisfied | working |
+| `SLOW` | Endpoints OK, but 100 KB not completed within 3 s | dropped |
+| `ENDPOINT_FAILED` | Corroboration rule not met | dead |
+| `TRANSPARENT_EGRESS` | Exit IP equals this machine's exit IP | dropped |
+| `STARTUP_FAILED` | Xray process didn't come up | dead |
+| `CORE_CONFIG_REJECTED` | Xray refused the generated config | invalid |
+| `UNSUPPORTED_*` | Scheme/transport/param not testable (e.g. ss plugin, hy2 obfs) | unsupported |
+| `INVALID_*` | Malformed link (bad host/port/auth/reality) | invalid |
+| `WORKER_ERROR` | Unexpected exception | failed |
+| `SKIPPED` | Time budget / stop reached | skipped |
+
+Invalid links, unsupported transports, and dead nodes are **three separate buckets** — a broken link is never counted as a working proxy.
+
+---
+
+## One config, one session
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant X as Xray (SOCKS5)
+    participant E as Endpoints
+    participant T as Trace / Geo
+    participant S as Speed mirror
+
+    W->>X: spawn (1 attempt), wait for SOCKS greeting
+    W->>E: probe up to 4 URLs (single pass, early exit)
+    E-->>W: ≥2 OK from ≥2 providers
+    W->>T: GET trace (ip, loc)
+    T-->>W: exit IP + country
+    W->>S: GET 100 KB (3 s budget)
+    S-->>W: full payload in time
+    W->>W: PASS → working.txt + enriched remark
+    W->>X: terminate
 ```
 
-| Part | Meaning |
-|---|---|
-| `🇩🇪-DE` | Exit country (flag + ISO code). Omitted if geo lookup failed. |
-| `GEMINI` | Tested: Gemini loaded with no geo-block detected. |
-| `NOGEMINI` | Tested: Gemini's "not supported in your country" page detected. |
-| `GEMERR` | **Inconclusive** — timeout, captcha/consent wall, HTTP error. *Not* the same as blocked. |
-| `DEAD` | The proxy itself failed the liveness probe (only appears in enrich-only runs). |
-| `-042` | Per-run index so identical results still get unique names. |
+---
 
-> `GEMINI` refers to the **web app** (gemini.google.com), not the API / AI Studio.
+## Example results
 
-## Supported protocols
+*Illustrative data — your own runs write real numbers to `logs/summary.json`.*
 
-| Supported | Skipped (counted + logged) |
-|---|---|
-| `vmess` (JSON variants, URL-safe base64) | `hysteria` / `hysteria2`, `tuic` (need sing-box) |
-| `vless` (ws / grpc / h2 / tcp / httpupgrade / xhttp, TLS + REALITY) | `wireguard`, `ssr` |
-| `trojan` (TLS implied when `security` is omitted) | `ss` with SIP003 plugins (`obfs`, `v2ray-plugin`) |
-| `shadowsocks` (SIP002, legacy base64, plaintext userinfo) | `kcp` / `quic` transports, REALITY without `pbk` |
+```mermaid
+pie showData title Verdict distribution (1000 configs)
+    "PASS" : 180
+    "SLOW" : 95
+    "ENDPOINT_FAILED" : 520
+    "TRANSPARENT" : 15
+    "UNSUPPORTED" : 120
+    "INVALID" : 70
+```
 
-Subscriptions may be plain text, base64 (standard or URL-safe, up to 3 layers),
-or mixed line-by-line — all are normalized before extraction.
+```mermaid
+xychart-beta
+    title "100 KB completion time — tested nodes (example)"
+    x-axis [under1s, 1to2s, 2to3s, over3s]
+    y-axis "configs" 0 --> 400
+    bar [210, 165, 90, 335]
+```
 
-## Requirements
+`over3s` (and incomplete downloads) are `SLOW` and dropped from `working.txt`.
 
-- Python **3.10+**
-- `pip install "requests[socks]"`
-- **xray** binary — auto-downloaded into `./bin/` if missing (disable with
-  `--no-install-xray`, pin with `XRAY_VERSION=v26.11.9`, or set `XRAY_BINARY`).
+---
 
-## Quick start (local)
+## Quick start
 
 ```bash
-pip install "requests[socks]"
-
-# one subscription URL per line; '#' comments allowed
-nano sub_links.txt
-
-python proxy-pipeline.py                  # interactive menu (TTY only)
-python proxy-pipeline.py --steps 1+2+3    # non-interactive
-python proxy-pipeline.py --steps 1+2 --custom-file my_nodes.txt
+pip install requests
+# put subscription URLs and/or proxy links in sub_links.txt (one per line, '#' comments ok)
+python proxy_pipeline.py                 # interactive (TTY)
+python proxy_pipeline.py --steps "1+2+3" # non-interactive
+python proxy_pipeline.py --self-test     # offline parser/logic sanity check
 ```
 
-## CLI reference
+Xray is auto-installed into `./bin/` (pinned `v26.11.9`, SHA256-verified) if missing.
+Disable with `--no-install-xray`, or point at your own via `XRAY_BINARY`.
+
+```bash
+# test a local file instead of fetching
+python proxy_pipeline.py --steps "1+2+3" --custom-file nodes.txt
+
+# CI-style: bounded runtime, fewer workers, custom output dir
+python proxy_pipeline.py --steps "1+2+3" --time-budget 25 --workers 16 --out-dir run1
+```
+
+---
+
+## CLI
 
 | Flag | Default | Description |
-|---|---|---|
-| `--steps` | prompt / `1+2+3` in CI | Step combo: `1`, `1+2`, `1+2+3`, `1+3`. Step 1 is always required. |
-| `--custom-file PATH` | — | Use a local config file as the source instead of fetching. |
-| `--workers N` | `20` | Concurrent test workers (each ≈ one xray process, ~35 MB RAM). |
-| `--time-budget MIN` | `0` (unlimited) | Stop testing gracefully after N minutes; partial results are still saved. |
-| `--fetch-proxy URL` | — | Proxy for fetching subscriptions / downloading xray, e.g. `socks5h://127.0.0.1:1080`. |
-| `--allow-insecure` | off | Honor `allowInsecure=1` links (self-signed certs). Off by default — enabling it makes those tests MITM-able. |
-| `--no-install-xray` | off | Fail instead of auto-downloading xray when it's missing. |
+|------|---------|-------------|
+| `--steps` | CI: `1+2+3` | Step combo (`1`, `1+2`, `1+2+3`). Env: `PROXY_STEPS`. |
+| `--custom-file` | – | Load this file as the source instead of fetching. |
+| `--workers` | `40` | Concurrent test workers (steps 2/3). |
+| `--time-budget` | `0` | Minutes; stop gracefully after this (0 = unlimited). |
+| `--fetch-proxy` | – | Proxy for fetching subscriptions / installing Xray. Env: `FETCH_PROXY`. |
+| `--no-egress-check` | off | Disable the exit-IP transparency check. |
+| `--strict-params` | off | Reject links with unknown query parameters. |
+| `--socks-impl` | `builtin` | `builtin` (no deps) or `pysocks` (needs `requests[socks]`). |
+| `--out-dir` | cwd | Base directory for `ALIVE/` and `logs/`. |
+| `--no-install-xray` | off | Don't auto-download Xray when missing. |
+| `--self-test` | – | Run offline self-test and exit. |
 
-### Environment variables
+> `allowInsecure=1` is honored from the **first** attempt (there is no retry). No `--min-kbps`, `--retry-failed`, or insecure-retry flags exist in this edition.
 
-| Variable | Purpose |
-|---|---|
-| `PROXY_STEPS` | Default for `--steps` (handy for scheduled CI runs). |
-| `FETCH_PROXY` | Default for `--fetch-proxy` (store as a CI secret). |
-| `XRAY_BINARY` | Path/name of an existing xray binary. |
-| `XRAY_VERSION` | Pin the auto-installed release, e.g. `v26.11.9`. Default: latest. |
-| `GITHUB_ACTIONS` / `CI` | Auto-detected: disables prompts, defaults steps to `1+2+3`. |
-| `GITHUB_STEP_SUMMARY` | Auto-detected: a results table is appended to the job summary. |
+## Environment variables
 
-**Exit codes:** `0` success · `1` error or empty source · `130` interrupted / stopped early.
+| Var | Purpose |
+|-----|---------|
+| `PROXY_STEPS` | Default step combo when `--steps` is absent. |
+| `FETCH_PROXY` | Proxy for subscription fetch / Xray install (socks needs PySocks). |
+| `TRACE_URL` | Override the exit-IP/geo echo endpoint (default Cloudflare trace). |
+| `LOCAL_EXIT_IP` | Pin your expected exit IP for the transparency check. |
+| `XRAY_VERSION` | Release pin (default `v26.11.9`; `latest` allowed). |
+| `XRAY_BINARY` | Use an existing Xray binary instead of auto-install. |
+| `GITHUB_ACTIONS` / `CI` | Detected → non-interactive, steps default `1+2+3`. |
+| `GITHUB_STEP_SUMMARY` | Appended with a Markdown report automatically. |
 
-## GitHub Actions setup
+---
 
-1. Commit `proxy_pipeline.py`, `sub_links.txt`, and the workflow below.
-2. Add `bin/` to `.gitignore` (the auto-installed xray binary shouldn't be committed).
-3. The workflow needs `contents: write` (already declared below).
-4. Runs every 6 hours, or manually via **Actions → proxy-pipeline → Run workflow**.
+## Outputs
 
-`.github/workflows/proxy-pipeline.yml`:
+```
+ALIVE/
+  all.txt         deduplicated source configs
+  working.txt     configs that passed endpoint + transparency + speed gates
+  enriched.txt    geo-annotated configs
+logs/
+  endpoint_checks.txt   per-config verdict + evidence
+  speed_test.txt        speed table (fastest first) + avg/median/max
+  enrich_checks.txt     geo diagnostics
+  parse_failed.txt      redacted IDs of unparseable links
+  failed.txt            redacted IDs of failed subscription URLs
+  summary.json          machine-readable summary
+```
+
+**Enriched remark format**
+
+```
+alive : {flag}-{CC}-{idx:03d}-{kbps}KB     e.g. 🇩🇪-DE-001-1234KB
+dead  : {flag}-{CC}-DEAD-{idx:03d}         (enrich-only mode)
+unknown country → UN
+```
+
+---
+
+## Supported protocols & transports
+
+| Testable | Retained but not testable |
+|----------|---------------------------|
+| `vmess`, `vless`, `trojan`, `ss`, `hy2`/`hysteria2`, `socks`/`socks5`/`socks5h` | `ssr`, `hysteria`/`hy`, `tuic`/`tuic5`, `wireguard`/`wg`, `anytls`, `socks4`/`socks4a` |
+
+- **Transports:** `tcp` (raw), `ws`, `grpc`, `h2`, `httpupgrade`, `xhttp` (splithttp), `hysteria`.
+- **Security:** `none`, `tls`, `reality`.
+- **Explicitly unsupported (bucketed, not "dead"):** ss plugins/obfs, hysteria2 obfs (salamander), vmess JSON with external query, REALITY without `pbk` or over an unsupported transport.
+
+---
+
+## GitHub Actions
 
 ```yaml
-name: proxy-pipeline
-
+name: scan
 on:
-  schedule:
-    - cron: "0 */6 * * *"        # every 6 hours (UTC)
   workflow_dispatch:
-    inputs:
-      steps:
-        description: "Steps (1 / 1+2 / 1+2+3)"
-        default: "1+2+3"
-
-permissions:
-  contents: write
-
-concurrency:
-  group: proxy-pipeline
-  cancel-in-progress: false
+  schedule:
+    - cron: "0 */6 * * *"
 
 jobs:
-  run:
+  scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install dependencies
-        run: python -m pip install "requests[socks]"
-
-      - name: Run pipeline
-        run: |
-          python proxy-pipeline.py \
-            --steps "${{ github.event.inputs.steps || '1+2+3' }}" \
-            --time-budget 75
-
-      - name: Upload diagnostics
+      - run: pip install requests
+      - name: Run scanner
+        run: python proxy_pipeline.py --steps "1+2+3" --time-budget 25 --workers 16
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: pipeline-logs
-          path: logs/
-          retention-days: 7
-
-      - name: Commit results
-        if: always()
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add ALIVE logs/summary.json
-          git diff --cached --quiet || git commit -m "chore: update proxy lists [skip ci]"
-          git push
+          name: results
+          path: |
+            ALIVE/
+            logs/
 ```
 
-**Safety pair:** `--time-budget 75` + `timeout-minutes: 90`. The script stops testing
-at 75 minutes, flushes everything, and the commit step still runs — partial results
-beat no results. If all subscription fetches fail, the script exits non-zero
-**without overwriting** your previous lists.
+The job writes a report to `$GITHUB_STEP_SUMMARY` and `logs/summary.json` even when the time budget cuts testing short.
 
-## Using the lists
+---
 
-Import `ALIVE/enriched.txt` into any client that accepts raw share links
-(v2rayN, NekoBox, …), or point the client's subscription field at the file's
-**raw GitHub URL** — plain-text URI lists work as subscriptions in most clients.
-Filter by remark: keep `GEMINI`, treat `GEMERR` as "untested", avoid `NOGEMINI`.
+## Verification
 
-## Project layout & logs
+- `--self-test` covers parsing, dedupe, sanitization, the speed-gate predicate, and endpoint provider diversity.
+- The built-in SOCKS5 transport is validated end-to-end (HTTP, `204`, keep-alive, TLS-over-SOCKS) against urllib3 2.x.
+- Offline integration runs confirm: fast nodes → `PASS`, a node stalling past 3 s → `SLOW` (dropped), dead endpoints in enrich-only → `DEAD`.
 
-```
-.
-├── proxy_pipeline.py
-├── sub_links.txt              # your subscription URLs
-├── .github/workflows/proxy-pipeline.yml
-├── ALIVE/
-│   ├── all.txt                # deduplicated source configs
-│   ├── working.txt            # configs that passed the endpoint test
-│   └── enriched.txt           # annotated configs
-├── logs/
-│   ├── summary.json           # machine-readable run summary (committed)
-│   ├── enrich_checks.txt      # per-node Gemini status + response excerpts
-│   ├── failed.txt             # subscription URLs that failed to fetch
-│   └── fatal.txt              # traceback, if the run crashed
-└── bin/                       # auto-installed xray (gitignored)
-```
+## Design trade-offs (intentional)
 
-## Troubleshooting
+- **No retries** → a flaky node where only one provider answers on the first pass is `DEAD`. Strict by design.
+- **Single speed mirror** (Cloudflare) → no fallback if it's unreachable from the exit.
+- **Fail-closed install** → a transient GitHub hiccup during auto-install aborts the run; set `XRAY_BINARY` to a pre-installed binary if that's a problem.
+- **40 workers** spawn 40 Xray processes (~1–2 GB RSS). Lower `--workers` on small runners.
 
-| Symptom | Fix |
-|---|---|
-| `SOCKS proxy support is missing` | `pip install "requests[socks]"` |
-| xray download fails | Set `XRAY_BINARY`, or `FETCH_PROXY` if GitHub is unreachable from your network. |
-| Everything is `GEMERR` | Read `logs/enrich_checks.txt` — likely captcha walls (datacenter IPs) or Google changed the page. |
-| Subscriptions fail on CI but work locally | Provider blocks datacenter IPs → set a `FETCH_PROXY` secret. |
-| Job hits its timeout | Lower `--time-budget`, or raise `timeout-minutes`. |
-| Lists unchanged after a run | Check `logs/failed.txt` — an empty source never overwrites previous outputs. |
+## Requirements
 
-## Accuracy notes & limitations
-
-- **Gemini detection is a heuristic** (English forced via `?hl=en`, HTML/JSON-escaped
-  apostrophes handled, consent/captcha pages classified as `GEMERR`). Audit
-  `logs/enrich_checks.txt` after the first run to confirm the block marker appears
-  in served pages.
-- **Geo** comes from Cloudflare's `/cdn-cgi/trace` over HTTPS (`loc=`), with
-  ip-api.com as fallback (HTTP-only, 45 req/min per IP).
-- **Deduplication** uses the full functional fingerprint (address, port, credentials,
-  transport, TLS parameters) — remarks are ignored, so rebranded duplicates collapse.
-- Free public nodes churn constantly; every list is a snapshot, not a guarantee.
-- `GEMERR` means *unknown*, not *blocked* — don't discard those nodes blindly.
+- Python **3.10+**, `requests`
+- Xray (auto-installed, or supply `XRAY_BINARY`)
+- Optional: `requests[socks]` for `--socks-impl pysocks` or a SOCKS `--fetch-proxy`
 
 ## Disclaimer
 
-For testing your own proxies and lawful personal use. Respect your providers'
-terms of service and applicable local laws. No warranty — the lists are provided
-as-is.
+Test only proxies you are authorized to use. This tool makes outbound connections through the supplied configs; respect applicable laws and the terms of the services you probe.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
