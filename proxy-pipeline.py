@@ -53,7 +53,7 @@ LOG_DIR = Path("logs")
 BIN_DIR = SCRIPT_DIR / "bin"
 FETCH_TIMEOUT = (5, 20)
 FETCH_WORKERS = 8
-MAX_SUB_BYTES = 10_000_000
+MAX_SUB_BYTES = 50_000_000
 FETCH_PROXIES: dict | None = None
 BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
@@ -211,7 +211,7 @@ def fetch_once(url: str) -> tuple[bool, str]:
             text = b"".join(chunks).decode("utf-8-sig").strip()
             return (True, text) if text else (False, "Empty response")
     except Exception as e:
-        return False, type(e).__name__
+        return False, f"{type(e).__name__}: {e}"
 
 def country_flag(code: str) -> str:
     code = (code or "").upper()
