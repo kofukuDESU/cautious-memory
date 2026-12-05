@@ -67,13 +67,11 @@ XRAY_START_ATTEMPTS = 1
 TEST_ENDPOINTS = [
     ("https://cp.cloudflare.com/generate_204", 204, None),
     ("https://www.gstatic.com/generate_204", 204, None),
-    ("https://connectivitycheck.gstatic.com/generate_204", 204, None),
-    ("https://captive.apple.com/hotspot-detect.html", 200, "success"),
 ]
-TEST_TIMEOUT = (5, 8)
+TEST_TIMEOUT = (2, 3)
 ENDPOINT_CONFIRM_ENDPOINTS = 2
 ENDPOINT_CONFIRM_CROSS_ORG = True
-ENDPOINT_BUDGET = 25.0
+ENDPOINT_BUDGET = 10.0
 TEST_WORKERS = 40
 
 def _registrable_domain(host: str) -> str:
@@ -91,7 +89,7 @@ SPEED_URL = "https://speed.cloudflare.com/__down?bytes=100000"
 
 TRACE_URL = os.environ.get("TRACE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
 GEO_FALLBACK_URLS = ["https://ipinfo.io/country", "https://api.country.is/"]
-GEO_TIMEOUT = 6
+GEO_TIMEOUT = 2
 EGRESS_CHECK = True
 DIRECT_IP: str | None = None
 DIRECT_IP_LOCK = threading.Lock()
