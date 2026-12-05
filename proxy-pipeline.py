@@ -23,7 +23,9 @@ Output (./ALIVE and ./logs)
   enriched remark: {flag}-{CC}-{idx}-{speed}KB  (dead in enrich-only: {flag}-{CC}-DEAD-{idx})
   logs/endpoint_checks.txt, speed_test.txt, enrich_checks.txt, parse_failed.txt, summary.json
 
-Requires: Python 3.10+, requests
+Exit status 2: partial scan, zero results, or otherwise non-publishable scan. Previous
+complete working/enriched outputs are preserved; new results use *.partial.txt.
+Requires: Python 3.10+, requests; requests[socks] recommended.
 """
 from __future__ import annotations
 import argparse, base64, io, ipaddress, json, math, os, platform, re, shutil
@@ -206,12 +208,21 @@ def fetch_once(url: str) -> tuple[bool, str]:
             for chunk in r.iter_content(65536):
                 size += len(chunk)
                 if size > MAX_SUB_BYTES:
-                    raise ValueError("subscription exceeds size cap")
+                    raise ValueError(f"subscription exceeds {MAX_SUB_BYTES:,}-byte size cap (received {size:,} bytes)")
                 chunks.append(chunk)
             text = b"".join(chunks).decode("utf-8-sig").strip()
             return (True, text) if text else (False, "Empty response")
+    except requests.HTTPError as e:
+        return False, f"HTTPError: HTTP {e.response.status_code}" if e.response is not None else "HTTPError"
+    except UnicodeError as e:
+        return False, f"{type(e).__name__}: response is not UTF-8 (byte {e.start})"
+    except requests.RequestException as e:
+        return False, f"{type(e).__name__}: request failed (URL redacted)"
+    except ValueError as e:
+        return False, (f"ValueError: {e}" if str(e).startswith("subscription exceeds ")
+                       else "ValueError: invalid request or response (details redacted)")
     except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+        return False, type(e).__name__
 
 def country_flag(code: str) -> str:
     code = (code or "").upper()
@@ -783,14 +794,14 @@ def xray_proxy(p: dict) -> Iterator[ProxyHandle]:
             if STOP.is_set() or deadline_exceeded():
                 break
             port = free_port()
-            cfg = {"log": {"loglevel": "none"},
+            cfg = {"log": {"loglevel": "warning"},
                    "inbounds": [{"port": port, "listen": "127.0.0.1",
                                  "protocol": "socks", "settings": {"udp": False}}],
                    "outbounds": [outbound]}
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             with err_path.open("wb") as errf:
                 proc = subprocess.Popen([XRAY_BIN, "run", "-c", str(cfg_path)],
-                                        stdout=subprocess.DEVNULL, stderr=errf)
+                                        stdout=errf, stderr=subprocess.STDOUT)
                 if wait_port(proc, port, XRAY_START_TIMEOUT):
                     try:
                         yield ProxyHandle(True, port=port)
@@ -803,7 +814,18 @@ def xray_proxy(p: dict) -> Iterator[ProxyHandle]:
             except OSError:
                 last_err = ""
         reason = _classify_xray_error(last_err) if last_err else "STARTUP_FAILED"
-        yield ProxyHandle(False, reason=reason, detail=last_err)
+        detail = ""
+        if last_err:
+            low = last_err.lower()
+            known = ("failed to parse", "invalid config", "unknown field", "cannot unmarshal",
+                     "error unmarshalling", "invalid json", "unsupported", "address already in use",
+                     "permission denied", "failed to listen", "failed to build", "invalid user",
+                     "invalid uuid", "not found", "failed to start")
+            hits = [m for m in known if m in low]
+            detail = "Xray reported: " + (", ".join(hits) if hits else "unclassified startup error")
+        else:
+            detail = "Xray produced no startup diagnostic"
+        yield ProxyHandle(False, reason=reason, detail=detail)
 
 def _xray_asset_name() -> str | None:
     system = platform.system()
@@ -1136,24 +1158,26 @@ def endpoint_check(transport: Transport) -> ProbeOutcome:
     start = time.monotonic()
     last = ProbeOutcome(False, kind="conn", detail="no endpoint answered")
     confirmed: dict[int, ProbeOutcome] = {}
+    evidence = []
     for idx, (url, expected, marker) in enumerate(TEST_ENDPOINTS):
         if STOP.is_set() or deadline_exceeded():
-            return ProbeOutcome(False, kind="stop", detail="stopped")
+            return ProbeOutcome(False, kind="stop", detail="stopped | " + " | ".join(evidence))
         remaining = ENDPOINT_BUDGET - (time.monotonic() - start)
         if remaining <= 0:
-            return ProbeOutcome(False, kind="timeout", detail="endpoint time budget exhausted", url=url)
+            return ProbeOutcome(False, kind="timeout", detail="endpoint time budget exhausted | " + " | ".join(evidence), url=url, confirmed=len(confirmed))
         connect = min(TEST_TIMEOUT[0], remaining)
         read = min(TEST_TIMEOUT[1], max(remaining - connect, 0.5))
         res = _probe_one(transport, url, expected, marker, connect, read)
         last = res
+        evidence.append(f"{urlsplit(url).hostname}: " + (f"HTTP {res.status} OK" if res.ok else f"{res.kind}: {res.detail}"))
         if res.ok:
             confirmed[idx] = res
             orgs = {_ENDPOINT_ORGS[i] for i in confirmed}
             if len(confirmed) >= need and (single_provider or not ENDPOINT_CONFIRM_CROSS_ORG or len(orgs) >= 2):
                 best = min(confirmed.values(), key=lambda o: o.latency_ms)
                 return ProbeOutcome(True, url=best.url, status=best.status,
-                                    latency_ms=best.latency_ms, confirmed=len(confirmed))
-    detail = last.detail or "no endpoint answered"
+                                    latency_ms=best.latency_ms, confirmed=len(confirmed), detail=" | ".join(evidence))
+    detail = " | ".join(evidence) or "no endpoint answered"
     if confirmed:
         detail = (f"{detail} | corroboration {len(confirmed)}/{need} endpoints "
                   f"({len({_ENDPOINT_ORGS[i] for i in confirmed})} provider(s))")
@@ -1176,6 +1200,11 @@ def trace_fetch(transport: Transport) -> TraceInfo:
                     k, _, v = line.partition("=")
                     fields[k.strip()] = v.strip()
             ip = fields.get("ip") or None
+            if ip:
+                try:
+                    ip = str(ipaddress.ip_address(ip))
+                except ValueError:
+                    ip = None
             cc = (fields.get("loc") or "").strip().upper()
             country = cc if re.fullmatch(r"[A-Z]{2}", cc) else None
             if ip or country:
@@ -1212,7 +1241,10 @@ def _one_direct_ip() -> str | None:
             if r.status_code == 200:
                 for line in (r.text or "").splitlines():
                     if line.startswith("ip="):
-                        return line.split("=", 1)[1].strip() or None
+                        try:
+                            return str(ipaddress.ip_address(line.split("=", 1)[1].strip()))
+                        except ValueError:
+                            return None
     except requests.RequestException:
         return None
     return None
@@ -1221,7 +1253,11 @@ def direct_exit_ip() -> str | None:
     global DIRECT_IP, DIRECT_IP_COMPUTED
     override = os.environ.get("LOCAL_EXIT_IP", "").strip()
     if override:
-        return override
+        try:
+            return str(ipaddress.ip_address(override))
+        except ValueError:
+            log("ERROR: invalid LOCAL_EXIT_IP override")
+            return None
     with DIRECT_IP_LOCK:
         if DIRECT_IP_COMPUTED:
             return DIRECT_IP
@@ -1276,20 +1312,29 @@ def test_worker(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
 def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
     with xray_proxy(p) as handle:
         if not handle.ok:
+            _check_stop()
             return Outcome(False, reason=handle.reason or "STARTUP_FAILED", detail=handle.detail)
         with make_transport(handle.port) as transport:
             probe = endpoint_check(transport)
             if not probe.ok:
+                if probe.kind == "stop" or STOP.is_set() or deadline_exceeded():
+                    raise TaskSkipped()
                 detail = f"{probe.kind}: {probe.detail}".strip(": ")
                 dead = EnrichResult.make_dead(detail) if do_enrich else None
                 return Outcome(False, enrich=dead, reason="ENDPOINT_FAILED", detail=detail,
                                endpoint=probe.url, latency_ms=probe.latency_ms)
+            _check_stop()
             trace = trace_fetch(transport)
-            if EGRESS_CHECK and trace.ip and DIRECT_IP and trace.ip == DIRECT_IP:
+            _check_stop()
+            if EGRESS_CHECK and (not trace.ip or not DIRECT_IP):
+                return Outcome(False, reason="EGRESS_UNVERIFIED", detail="Missing verified exit IP",
+                               endpoint=probe.url, latency_ms=probe.latency_ms)
+            if EGRESS_CHECK and trace.ip == DIRECT_IP:
                 return Outcome(False, reason="TRANSPARENT_EGRESS",
                                detail=f"exit IP {trace.ip} is this machine's own exit IP",
                                egress_ip=trace.ip, endpoint=probe.url, latency_ms=probe.latency_ms)
             speed = speed_check(transport) if do_endpoint else None
+            _check_stop()
             if do_endpoint and not (speed.complete and speed.seconds <= SPEED_DEADLINE):
                 return Outcome(False, speed=speed, reason="SLOW",
                                detail=(f"{speed.received}/{SPEED_TEST_BYTES} B in {speed.seconds:.2f}s "
@@ -1298,7 +1343,7 @@ def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
                                latency_ms=probe.latency_ms, egress_ip=trace.ip or "")
             enrich = enrich_geo(transport, trace) if do_enrich else None
             return Outcome(True, enrich=enrich, speed=speed, reason="PASS",
-                           endpoint=f"{probe.url} (HTTP {probe.status})",
+                           endpoint=f"{probe.url} (HTTP {probe.status})", detail=probe.detail,
                            latency_ms=probe.latency_ms, egress_ip=trace.ip or "")
 
 def _render_bar(prefix: str, done: int, total: int, start: float, extra: str) -> None:
@@ -1321,7 +1366,13 @@ def _endline() -> None:
 
 def _write(path: Path, uris: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(uris) + ("\n" if uris else ""), encoding="utf-8")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(uris) + ("\n" if uris else ""))
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 class LineWriter:
     def __init__(self, path: Path):
@@ -1522,8 +1573,11 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
     log(f"[Step 1] Total: {len(raw_uris)}  Unique: {len(unique)}")
     if skipped:
         log("[Step 1]   Skipped: " + ", ".join(f"{k}={v}" for k, v in skipped.most_common()))
-    _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in unique])
-    log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
+    if unique:
+        _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in unique])
+        log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
+    else:
+        log("[Step 1] No usable source configs; existing all.txt preserved.")
     if failures:
         fail_log = LOG_DIR / "failed.txt"
         with fail_log.open("w", encoding="utf-8", newline="\n") as f:
@@ -1546,8 +1600,11 @@ def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
     log(f"[Step 1] Loaded {len(configs)} unique configs")
     if skipped:
         log("[Step 1]   Skipped: " + ", ".join(f"{k}={v}" for k, v in skipped.most_common()))
-    _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in configs])
-    log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
+    if configs:
+        _write(ALIVE_DIR / "all.txt", [canonical_uri(u, p) for u, p in configs])
+        log(f"[Step 1] Saved: {ALIVE_DIR / 'all.txt'}")
+    else:
+        log("[Step 1] No usable source configs; existing all.txt preserved.")
     SUMMARY["source"] = {"custom_file": str(path), "raw": len(raw_uris), "unique": len(configs),
                          "failed_urls": 0, "skipped": dict(skipped)}
     return configs
@@ -1571,16 +1628,24 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
         log(f"[{label}]   {unsupported} unsupported, {invalid} invalid links (not counted as dead nodes)")
     if not testable:
         log(f"[{label}] Nothing testable.")
+        SUMMARY["scan_complete"] = False
         if do_endpoint:
-            _write(ALIVE_DIR / "working.txt", [])
+            log("No testable inputs; existing working.txt preserved.")
             _write(LOG_DIR / "speed_test.txt", [])
             SUMMARY["endpoint"] = {"pass": 0, "fail": 0, "slow": 0, "invalid": invalid,
                                    "unsupported": unsupported, "transparent": 0, "skipped": 0, "reasons": dict(reasons)}
         if do_enrich:
-            _write(ALIVE_DIR / "enriched.txt", [])
+            log("No testable inputs; existing enriched.txt preserved.")
             _write(LOG_DIR / "enrich_checks.txt", [])
             SUMMARY["enrich"] = {"alive": 0, "dead": 0, "skipped": 0, "reasons": dict(reasons)}
         return []
+    if args.batch_count > 1:
+        testable = [pair for pair in testable if int(_uri_id(pair[0]), 16) % args.batch_count == args.batch_index]
+    if args.limit:
+        testable = testable[:args.limit]
+    partial_mode = args.batch_count > 1 or bool(args.limit)
+    SUMMARY["selection"] = {"batch_index": args.batch_index, "batch_count": args.batch_count,
+                            "limit": args.limit, "selected": len(testable)}
     log(f"[{label}] Testing {len(testable)} configs (workers={args.workers})...")
     passed_pairs, enriched_pairs = [], []
     diag_entries, speed_entries, verdicts = [], [], []
@@ -1589,8 +1654,9 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
     speed_sum = speed_n = 0.0
     start = time.time()
     with ExitStack() as stack:
-        ww = stack.enter_context(LineWriter(ALIVE_DIR / "working.txt")) if do_endpoint else None
-        ew = stack.enter_context(LineWriter(ALIVE_DIR / "enriched.txt")) if do_enrich else None
+        ww = stack.enter_context(LineWriter(ALIVE_DIR / "working.partial.txt")) if do_endpoint else None
+        ew = stack.enter_context(LineWriter(ALIVE_DIR / "enriched.partial.txt")) if do_enrich else None
+        live_log = stack.enter_context(LineWriter(LOG_DIR / "endpoint_live.jsonl"))
         ex = stack.enter_context(ThreadPoolExecutor(max_workers=args.workers))
         futures = {}
         queue = iter(testable)
@@ -1625,6 +1691,9 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     reasons["WORKER_ERROR"] += 1
                     _endline()
                     log(f"[{label}]   ERR id={_uri_id(uri)}: {type(e).__name__}")
+                    verdicts.append(Verdict(_uri_id(uri), p.get("protocol", "?"),
+                        f"{p.get('address', '')}:{p.get('port', '')}", False, "WORKER_ERROR", type(e).__name__))
+                    live_log.write(json.dumps({"id": _uri_id(uri), "reason": "WORKER_ERROR", "alive": False, "detail": type(e).__name__}))
                     continue
                 reasons[outcome.reason] += 1
                 if outcome.speed is not None:
@@ -1667,6 +1736,9 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     endpoint=outcome.endpoint, latency_ms=outcome.latency_ms, egress_ip=outcome.egress_ip,
                     country=outcome.enrich.country if outcome.enrich else None,
                     speed=outcome.speed, attempts=outcome.attempts))
+                v = verdicts[-1]
+                live_log.write(json.dumps({"id": v.uri_id, "reason": v.reason, "alive": v.alive,
+                                           "detail": v.detail, "endpoint": v.endpoint}, ensure_ascii=False))
                 extra_parts = []
                 if do_endpoint:
                     extra_parts.append(f"PASS {passed} FAIL {failed}")
@@ -1688,6 +1760,18 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
             ex.shutdown(wait=False, cancel_futures=True)
     skipped_budget += max(0, len(testable) - done)
     reasons["SKIPPED"] += skipped_budget
+    complete = not partial_mode and not skipped_budget and not STOP.is_set() and not reasons["WORKER_ERROR"]
+    SUMMARY["scan_complete"] = complete
+    SUMMARY["publishable"] = complete and (passed > 0 if do_endpoint else geo_alive > 0)
+    for enabled, filename in ((do_endpoint, "working"), (do_enrich, "enriched")):
+        if enabled:
+            partial = ALIVE_DIR / f"{filename}.partial.txt"
+            if complete and partial.stat().st_size:
+                os.replace(partial, ALIVE_DIR / f"{filename}.txt")
+            elif complete:
+                log(f"Zero results: {partial}; previous {filename}.txt preserved (inspect logs).")
+            else:
+                log(f"Partial scan: {partial}; previous {filename}.txt preserved.")
     _endline()
     elapsed = time.time() - start
     verdict_path = LOG_DIR / "endpoint_checks.txt"
@@ -1696,7 +1780,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
         log(f"[{label}] Endpoint: PASS {passed}  FAIL {failed}  SLOW {slow}  TRANSPARENT {transparent}  "
             f"UNSUPPORTED {unsupported}  INVALID {invalid}  SKIPPED {skipped_budget}  ({elapsed:.0f}s)")
         log(f"[{label}] Speed gate: full {SPEED_TEST_BYTES} B within {SPEED_DEADLINE:g}s (single probe)")
-        log(f"[{label}] Saved: {ALIVE_DIR / 'working.txt'}")
+        log(f"[{label}] Results: {ALIVE_DIR / ('working.txt' if complete and passed else 'working.partial.txt')}")
         log(f"[{label}] Evidence: {verdict_path}")
         SUMMARY["endpoint"] = {"pass": passed, "fail": failed, "slow": slow, "invalid": invalid,
                                "unsupported": unsupported, "transparent": transparent,
@@ -1720,7 +1804,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
         diag_path = LOG_DIR / "enrich_checks.txt"
         _write_enrich_diagnostics(diag_path, diag_entries)
         log(f"[{label}] Geo: ALIVE {geo_alive}  DEAD {dead}  ({elapsed:.0f}s)")
-        log(f"[{label}] Saved: {ALIVE_DIR / 'enriched.txt'}  ({len(enriched_pairs)} configs)")
+        log(f"[{label}] Results: {ALIVE_DIR / ('enriched.txt' if complete and enriched_pairs else 'enriched.partial.txt')}  ({len(enriched_pairs)} configs)")
         log(f"[{label}] Diagnostics: {diag_path}")
         SUMMARY["enrich"] = {"alive": geo_alive, "dead": dead, "skipped": skipped_budget, "reasons": dict(reasons)}
     return enriched_pairs if do_enrich else passed_pairs
@@ -1757,11 +1841,10 @@ def _resolve_custom_path(arg: str) -> Path:
     return p
 
 def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
-    global FETCH_PROXIES, DEADLINE, ALIVE_DIR, LOG_DIR, STRICT_PARAMS, EGRESS_CHECK, SOCKS_IMPL
-    if args.out_dir:
-        base = Path(args.out_dir).expanduser()
-        ALIVE_DIR = base / "ALIVE"
-        LOG_DIR = base / "logs"
+    global FETCH_PROXIES, DEADLINE, ALIVE_DIR, LOG_DIR, STRICT_PARAMS, EGRESS_CHECK, SOCKS_IMPL, DIRECT_IP, DIRECT_IP_COMPUTED
+    base = Path(args.out_dir).expanduser() if args.out_dir else Path(".")
+    ALIVE_DIR = base / "ALIVE"
+    LOG_DIR = base / "logs"
     ensure_dirs()
     pipeline_start = time.time()
     SUMMARY.clear()
@@ -1771,7 +1854,10 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
     FETCH_PROXIES = None
     EGRESS_CHECK = not args.no_egress_check
     STRICT_PARAMS = args.strict_params
-    SOCKS_IMPL = args.socks_impl
+    DIRECT_IP = None
+    DIRECT_IP_COMPUTED = False
+    SOCKS_IMPL = ("pysocks" if pysocks_available() else "builtin") if args.socks_impl == "auto" else args.socks_impl
+    log(f"SOCKS transport: {SOCKS_IMPL}")
     if STEP_ENDPOINT in steps:
         log(f"Speed gate: full {SPEED_TEST_BYTES} B within {SPEED_DEADLINE:g}s (single probe, no retry)")
     if SOCKS_IMPL == "pysocks" and not pysocks_available():
@@ -1779,7 +1865,7 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         return 1
     custom = _resolve_custom_path(args.custom_file).resolve() if args.custom_file else None
     selected = [ALIVE_DIR / "all.txt", LOG_DIR / "parse_failed.txt", LOG_DIR / "failed.txt",
-                LOG_DIR / "summary.json", LOG_DIR / "fatal.txt", LOG_DIR / "endpoint_checks.txt"]
+                LOG_DIR / "summary.json", LOG_DIR / "fatal.txt", LOG_DIR / "endpoint_checks.txt", LOG_DIR / "endpoint_live.jsonl"]
     if STEP_ENDPOINT in steps:
         selected += [ALIVE_DIR / "working.txt", LOG_DIR / "speed_test.txt"]
     if STEP_ENRICH in steps:
@@ -1797,7 +1883,8 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
                 continue
         except OSError:
             pass
-        output.unlink(missing_ok=True)
+        if output.parent == LOG_DIR:
+            output.unlink(missing_ok=True)
     fetch_proxy = args.fetch_proxy or os.environ.get("FETCH_PROXY") or ""
     if fetch_proxy:
         if fetch_proxy.lower().startswith("socks") and not pysocks_available():
@@ -1831,18 +1918,20 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
             return 1
         if EGRESS_CHECK:
             ip = direct_exit_ip()
+            DIRECT_IP = ip
             if ip:
                 log(f"Exit-IP check active (local exit IP {ip})")
             else:
-                EGRESS_CHECK = False
-                log("Exit-IP check disabled (no stable direct exit IP available)")
+                log("ERROR: no stable direct exit IP; cannot verify egress. Existing outputs preserved.")
+                write_summary_files(time.time() - pipeline_start)
+                return 1
         result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
         if result is None:
             return 1
         current = result
     write_summary_files(time.time() - pipeline_start)
     log(f"Pipeline complete. Final configs: {len(current)}")
-    return 130 if STOP.is_set() else 0
+    return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH} and not SUMMARY.get("publishable") else 0)
 
 def run_self_test() -> int:
     failures = []
@@ -1916,8 +2005,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fetch-proxy", default=None, help="Proxy for fetching subscriptions/installing xray. Env: FETCH_PROXY.")
     parser.add_argument("--no-egress-check", action="store_true")
     parser.add_argument("--strict-params", action="store_true")
-    parser.add_argument("--socks-impl", choices=("builtin", "pysocks"), default="builtin")
+    parser.add_argument("--socks-impl", choices=("auto", "builtin", "pysocks"), default="auto")
     parser.add_argument("--out-dir", default=None)
+    parser.add_argument("--limit", type=int, default=0, help="Test at most N selected configs (0 = all); save partial results.")
+    parser.add_argument("--batch-count", type=int, default=1, help="Number of deterministic partitions of the same input snapshot.")
+    parser.add_argument("--batch-index", type=int, default=0, help="Zero-based partition to test.")
     parser.add_argument("--no-install-xray", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     return parser
@@ -1925,6 +2017,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.limit < 0 or args.batch_count < 1 or not 0 <= args.batch_index < args.batch_count:
+        parser.error("--limit >= 0 and 0 <= --batch-index < --batch-count required")
     if args.workers < 1:
         parser.error("--workers must be positive")
     if not math.isfinite(args.time_budget) or args.time_budget < 0:
