@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -91,17 +93,37 @@ jobs:
             ALIVE/enriched.txt
           retention-days: 7
           if-no-files-found: warn
+
       - name: Commit and push complete outputs
         if: success() && steps.pipeline.outputs.publish == 'true'
         shell: bash
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          # Only stage intended output files, not binaries, temp files or diagnostic secrets.
+
           git add -- ALIVE/all.txt
           for file in ALIVE/working.txt ALIVE/enriched.txt; do
-            if [[ -f "$file" ]]; then git add -- "$file"; fi
+            if [[ -f "$file" ]]; then
+              git add -- "$file"
+            fi
           done
+
           if git diff --cached --quiet; then exit 0; fi
+
           git commit -m 'chore: refresh proxy outputs [skip ci]'
-          git push origin HEAD:main
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git rebase origin/main
+
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+
+            echo "Push failed. Attempt $attempt of 3."
+            sleep 5
+          done
+
+          echo "::error::Unable to push outputs after 3 attempts."
+          exit 1
+
