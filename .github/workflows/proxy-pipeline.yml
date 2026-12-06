@@ -112,18 +112,29 @@ jobs:
 
           git commit -m 'chore: refresh proxy outputs [skip ci]'
 
-          for attempt in 1 2 3; do
-            git fetch origin main
-            git rebase origin/main
+          # Diagnostics were already uploaded as artifacts. Keep remaining
+          # changes out of the published commit and the rebase. No stash pop
+          # is needed on this disposable GitHub-hosted runner.
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            git stash push --include-untracked -m 'Unpublished pipeline changes'
+          fi
 
-            if git push origin HEAD:main; then
-              exit 0
+          for attempt in 1 2 3; do
+            if git fetch origin main; then
+              if git rebase FETCH_HEAD; then
+                if git push origin HEAD:main; then
+                  exit 0
+                fi
+              else
+                git rebase --abort || true
+                echo '::warning::Rebase failed; published files were not overwritten.'
+              fi
             fi
 
-            echo "Push failed. Attempt $attempt of 3."
-            sleep 5
+            echo "Publish attempt $attempt of 3 failed."
+            if [[ "$attempt" -lt 3 ]]; then sleep 5; fi
           done
 
-          echo "::error::Unable to push outputs after 3 attempts."
+          echo '::error::Unable to push outputs after 3 attempts.'
           exit 1
-
