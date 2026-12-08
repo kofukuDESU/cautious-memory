@@ -16,6 +16,7 @@ https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/refs/heads/main/Count
 https://raw.githubusercontent.com/mheidari98/.proxy/refs/heads/main/all
 https://github.com/Mahdi0024/ProxyCollector/raw/refs/heads/master/sub/proxies.txt
 https://raw.githubusercontent.com/Surfboardv2ray/TGParse/refs/heads/main/configtg.txt
+https://freesocks.org/api/v1/sub/3fccf674962468cfe2fe3512d6b3c94b
 https://raw.githubusercontent.com/HnCgs/HomayounConfigs/main/configs.txt
 https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt
 https://raw.githubusercontent.com/BlueKnightNet/blueknight_net-sub-link/refs/heads/blue-knight-net/BlueKnight.txt
