@@ -381,21 +381,3 @@ Test only proxies you are authorized to use. This tool makes outbound connection
 
 MIT — see [LICENSE](LICENSE).
 ```
-
-### What changed from the previous README
-
-**Graphs**
-- **Pipeline flowchart** — reflects the 50 MB cap, `endpoint_live.jsonl`, `*.partial.txt` outputs, and removed Gemini.
-- **Endpoint decision logic** — collapsed to the two live probes (Cloudflare + gstatic) and the tighter 10 s / `(2, 3)` timeout budget.
-- **Verdicts flowchart** — adds `EGRESS_UNVERIFIED` (when exit IP can't be measured) and splits the transparency check into "verified?" → "equal?".
-- **Sequence diagram** — mirrors the single-pass reality with the two early-exit paths (`EGRESS_UNVERIFIED`, `TRANSPARENT_EGRESS`).
-- **Example pie chart** — now includes an `EGRESS_UNVERIFIED` slice.
-
-**Text**
-- CLI table now covers `--limit`, `--batch-count`, `--batch-index`, and the `auto` socks-impl default.
-- Documented exit codes `0 / 1 / 2 / 130` and the partial-output preservation rule.
-- `TEST_TIMEOUT = (2, 3)` and `ENDPOINT_BUDGET = 10.0` reflected in the prose.
-- `MAX_SUB_BYTES = 50_000_000` mentioned under design trade-offs.
-- `endpoint_live.jsonl` added to the outputs tree.
-
-If you want the Mermaid diagrams as standalone `.mmd` files (so you can render them in CI, preview locally, or regenerate PNGs from `summary.json`), I can emit those too.
