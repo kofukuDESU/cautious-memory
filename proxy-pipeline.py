@@ -189,10 +189,21 @@ def sanitize_uri(raw: str) -> str:
             return rebuild(h)
     return rebuild(head.rstrip(_GLUE + _CLOSERS))
 
+def repair_uri(uri: str) -> str: #added from claude to fix ss:// issue that were vmess configs labeled as ss by source
+    head, sep, frag = uri.partition("#")
+    head = head.replace("&amp;", "&")
+    if head[:5].lower() == "ss://":
+        body = head[5:]
+        if re.match(r"[0-9a-fA-F-]{36}@", body) and "encryption=" in body:
+            head = "vless://" + body
+        elif body.startswith(("eyJ", "ew")) and _vmess_json(body.split("?")[0]):
+            head = "vmess://" + body
+    return head + sep + frag
+
 def extract_configs(text: str) -> list[str]:
     out = []
     for m in CONFIG_RE.finditer(text):
-        uri = sanitize_uri(m.group(0))
+        uri = sanitize_uri(repair_uri(m.group(0)))
         if uri:
             out.append(uri)
     return out
@@ -567,6 +578,8 @@ def fingerprint(p: dict, uri: str = "") -> tuple:
         _as_str(p.get("pbk") or ""), _as_str(p.get("sid") or ""), _as_str(p.get("spx") or ""),
         _as_str(p.get("fp") or ""), _as_str(p.get("alpn") or "").lower(),
         _as_str(p.get("allowInsecure") or ""), _as_str(p.get("extra") or ""),
+        _as_str(p.get("plugin") or ""), _as_str(p.get("obfs") or ""), #Changed by claude
+        _as_str(p.get("obfsPassword") or ""),
     )
 
 def parse_and_dedupe(raw_uris: list[str]) -> tuple[list[tuple[str, dict]], Counter]:
