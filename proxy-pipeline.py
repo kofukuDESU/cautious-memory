@@ -5,12 +5,16 @@ Pipeline
 2 = Endpoint : single-pass multi-endpoint HTTPS probes + egress/geo fingerprint
                + ONE 100 KB download probe on ONE xray session per config
 3 = Enrich   : geolocation only (country code). No Gemini / site checks.
+4 = Residential : verify the exit IP is residential (ip-api.com proxy/hosting flags)
 PASS rule (step 2)
 * >= 2 DISTINCT endpoints from >= 2 providers answer exactly as expected
   (single pass, no checkpoint retries).
 * exit IP differs from this machine's own exit IP.
 * the full 100 KB probe completes within 3.0 s wall clock (single download,
   no mirror fallback, no retry). Raw KB/s is logged but NOT gated.
+PASS rule (step 4)
+* ip-api.com reports proxy=false AND hosting=false for the exit IP
+  (mobile=true is allowed and noted separately).
 No retries anywhere in the testing path: one xray start attempt, one endpoint
 pass, one speed probe, one node attempt.
 Certificates: Xray removed allowInsecure, so for TLS links that set it (and carry
@@ -18,8 +22,13 @@ no pin) the server certificate is fetched first. If it fails normal verification
 its SHA-256 is pinned, and the saved link gets pcs= (pinSHA256= for Hysteria2).
 Pins already in a link (pcs / pinSHA256, vcn) are honored.
 Output (./ALIVE and ./logs)
-all.txt / working.txt / enriched.txt
+all.txt / working.txt / enriched.txt / enriched_residential.txt
+Per-protocol splits of the above (when the corresponding step runs):
+  working_<proto>.txt / enriched_<proto>.txt / enriched_residential_<proto>.txt
+  e.g. enriched_vless.txt, enriched_trojan.txt, enriched_hysteria2.txt,
+       enriched_socks5.txt, enriched_http.txt, ...
 enriched remark: {flag}-{CC}-{idx}-{speed}KB  (dead in enrich-only: {flag}-{CC}-DEAD-{idx})
+enriched_residential remark: same, with "-RES" suffix to certify the residential match
 logs/endpoint_checks.txt, speed_test.txt, enrich_checks.txt, parse_failed.txt, summary.json
 Exit status 2: partial scan, zero results, or otherwise non-publishable scan. Previous
 complete working/enriched outputs are preserved; new results use *.partial.txt.
@@ -110,6 +119,7 @@ PROXY_HANDSHAKE_TIMEOUT = 3.0 # SOCKS4 reply / TLS handshake
 BRIDGE_IDLE_TIMEOUT = 30.0
 SOCKS_IMPL = "builtin"
 STEP_SOURCE, STEP_ENDPOINT, STEP_ENRICH = 1, 2, 3
+STEP_RESIDENTIAL = 4
 IS_TTY = sys.stdout.isatty()
 IN_CI = bool(os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"))
 STOP = threading.Event()
@@ -117,6 +127,14 @@ DEADLINE: float | None = None
 SUMMARY: dict = {}
 LAST_PARSE_ERROR = ""
 MAX_DECODE_LAYERS = 3
+# ---- Residential-IP classification (Step 4) ----
+RESIDENTIAL_CHECK_ENABLED = True
+RESIDENTIAL_API_URL = ("http://ip-api.com/json/{ip}"
+                       "?fields=status,message,proxy,hosting,mobile,isp,org,as,query")
+RESIDENTIAL_TIMEOUT = 3
+RESIDENTIAL_THROTTLE_SEC = 1.34     # ~45 req/min (ip-api.com free tier)
+RESIDENTIAL_RATE_LOCK = threading.Lock()
+RESIDENTIAL_LAST_CALL = 0.0
 def ensure_dirs() -> None:
     ALIVE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1369,6 +1387,21 @@ class EnrichResult:
     def make_dead(cls, reason: str) -> "EnrichResult":
         return cls(None, True, reason)
 @dataclass
+class ResidentialResult:
+    ip: str | None = None
+    is_residential: bool = False
+    is_mobile: bool = False
+    proxy_flag: bool | None = None
+    hosting_flag: bool | None = None
+    mobile_flag: bool | None = None
+    isp: str = ""
+    org: str = ""
+    asn: str = ""
+    detail: str = ""
+    @classmethod
+    def make_unknown(cls, reason: str) -> "ResidentialResult":
+        return cls(detail=reason)
+@dataclass
 class SpeedResult:
     kbps: float
     received: int
@@ -1381,6 +1414,7 @@ class Outcome:
     alive: bool
     enrich: EnrichResult | None = None
     speed: SpeedResult | None = None
+    residential: ResidentialResult | None = None
     reason: str = "PASS"
     detail: str = ""
     endpoint: str = ""
@@ -1402,6 +1436,7 @@ class Verdict:
     egress_ip: str = ""
     country: str | None = None
     speed: SpeedResult | None = None
+    residential: ResidentialResult | None = None
     attempts: int = 1
 @dataclass
 class ProbeOutcome:
@@ -1514,6 +1549,49 @@ def geo_fallback(transport: Transport) -> str | None:
         except requests.RequestException:
             continue
     return None
+def _residential_throttle() -> None:
+    """Respect ip-api.com free-tier rate limit (~45 req/min) across threads."""
+    global RESIDENTIAL_LAST_CALL
+    with RESIDENTIAL_RATE_LOCK:
+        now = time.monotonic()
+        wait = RESIDENTIAL_THROTTLE_SEC - (now - RESIDENTIAL_LAST_CALL)
+        if wait > 0:
+            time.sleep(wait)
+        RESIDENTIAL_LAST_CALL = time.monotonic()
+def residential_check(transport: Transport, exit_ip: str | None) -> ResidentialResult:
+    """Query ip-api.com through the proxy for the exit IP's privacy flags.
+    Residential PASS rule: proxy == False AND hosting == False.
+    Mobile IPs are counted as residential-like but flagged separately."""
+    if not RESIDENTIAL_CHECK_ENABLED:
+        return ResidentialResult.make_unknown("residential check disabled")
+    if not exit_ip:
+        return ResidentialResult.make_unknown("no exit IP available")
+    _residential_throttle()
+    url = RESIDENTIAL_API_URL.format(ip=exit_ip)
+    try:
+        r = transport.get(url, timeout=RESIDENTIAL_TIMEOUT)
+        if r.status_code != 200:
+            return ResidentialResult.make_unknown(f"HTTP {r.status_code}")
+        data = r.json()
+    except (requests.RequestException, ValueError) as e:
+        return ResidentialResult.make_unknown(f"{type(e).__name__}: {e}")
+    if data.get("status") != "success":
+        return ResidentialResult.make_unknown(data.get("message", "API status != success"))
+    proxy_flag = data.get("proxy")
+    hosting_flag = data.get("hosting")
+    mobile_flag = data.get("mobile")
+    is_residential = (proxy_flag is False and hosting_flag is False)
+    return ResidentialResult(
+        ip=data.get("query") or exit_ip,
+        is_residential=is_residential,
+        is_mobile=bool(mobile_flag),
+        proxy_flag=proxy_flag,
+        hosting_flag=hosting_flag,
+        mobile_flag=mobile_flag,
+        isp=data.get("isp") or "",
+        org=data.get("org") or "",
+        asn=data.get("as") or "",
+    )
 def _one_direct_ip() -> str | None:
     try:
         with requests.Session() as s:
@@ -1582,10 +1660,12 @@ def speed_check(transport: Transport) -> SpeedResult:
                        throughput=(received / 1000.0) / transfer)
 def enrich_geo(transport: Transport, trace: TraceInfo) -> EnrichResult:
     return EnrichResult(country=trace.country or geo_fallback(transport))
-def test_worker(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
+def test_worker(p: dict, do_endpoint: bool, do_enrich: bool,
+                do_residential: bool = False) -> Outcome:
     _check_stop()
-    return _probe_config(p, do_endpoint, do_enrich)
-def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
+    return _probe_config(p, do_endpoint, do_enrich, do_residential)
+def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool,
+                  do_residential: bool = False) -> Outcome:
     with xray_proxy(p) as handle:
         if not handle.ok:
             _check_stop()
@@ -1618,9 +1698,11 @@ def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
                                endpoint=f"{probe.url} (HTTP {probe.status})",
                                latency_ms=probe.latency_ms, egress_ip=trace.ip or "")
             enrich = enrich_geo(transport, trace) if do_enrich else None
-            return Outcome(True, enrich=enrich, speed=speed, reason="PASS",
+            residential = residential_check(transport, trace.ip) if do_residential else None
+            return Outcome(True, enrich=enrich, speed=speed, residential=residential, reason="PASS",
                            endpoint=f"{probe.url} (HTTP {probe.status})", detail=probe.detail,
-                           latency_ms=probe.latency_ms, egress_ip=trace.ip or "", mode=handle.mode, pin=handle.pin)
+                           latency_ms=probe.latency_ms, egress_ip=trace.ip or "",
+                           mode=handle.mode, pin=handle.pin)
 def _render_bar(prefix: str, done: int, total: int, start: float, extra: str) -> None:
     pct = done / total if total else 1.0
     filled = int(30 * pct)
@@ -1646,6 +1728,39 @@ def _write(path: Path, uris: list[str]) -> None:
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+# ---- per-protocol categorized export ----
+_PROTO_FILE_MAP = {
+    "hy2": "hysteria2", "hysteria2": "hysteria2",
+    "hysteria": "hysteria", "hy": "hysteria",
+    "tuic": "tuic", "tuic5": "tuic",
+    "wireguard": "wireguard", "wg": "wireguard",
+    "socks": "socks5", "socks5": "socks5", "socks5h": "socks5",
+    "socks4": "socks4", "socks4a": "socks4",
+    "http": "http", "https": "http",
+}
+def uri_protocol_stem(uri: str) -> str:
+    """Group a saved URI by a clean protocol stem (scheme, normalized)."""
+    if "://" not in uri:
+        return "unknown"
+    scheme = uri.split("://", 1)[0].lower()
+    return _PROTO_FILE_MAP.get(scheme, scheme)
+def _write_protocol_split(base_name: str, pairs: list[tuple[str, dict]],
+                          complete: bool) -> None:
+    """Write ALIVE/<base_name>_<proto>.txt files, one per protocol present."""
+    if not pairs:
+        return
+    groups: dict[str, list[str]] = {}
+    for uri, _p in pairs:
+        groups.setdefault(uri_protocol_stem(uri), []).append(uri)
+    for stem, uris in sorted(groups.items()):
+        partial = ALIVE_DIR / f"{base_name}_{stem}.partial.txt"
+        _write(partial, uris)
+        if complete:
+            final = ALIVE_DIR / f"{base_name}_{stem}.txt"
+            os.replace(partial, final)
+            log(f"  Categorized: {final} ({len(uris)} configs)")
+        else:
+            log(f"  Partial ({stem}): {partial} ({len(uris)} configs)")
 class LineWriter:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1698,6 +1813,18 @@ def _write_verdicts(path: Path, verdicts: list[Verdict]) -> None:
             if v.speed is not None and v.speed.received:
                 f.write(f"Speed: {v.speed.kbps:.1f} KB/s (ttfb {v.speed.ttfb:.2f}s, "
                         f"throughput {v.speed.throughput:.1f} KB/s)\n")
+            if v.residential is not None:
+                rr = v.residential
+                if rr.detail:
+                    status = f"UNKNOWN ({rr.detail})"
+                elif rr.is_residential:
+                    status = "RESIDENTIAL" + (" (mobile)" if rr.is_mobile else "")
+                else:
+                    status = "NOT-RESIDENTIAL"
+                f.write(f"Residential: {status}  "
+                        f"(proxy={rr.proxy_flag} hosting={rr.hosting_flag} mobile={rr.mobile_flag})\n")
+                if rr.isp or rr.asn:
+                    f.write(f"ISP: {rr.isp or '?'}  ASN: {rr.asn or '?'}\n")
             if v.detail:
                 f.write(f"Detail: {v.detail}\n")
             f.write("-" * 80 + "\n")
@@ -1736,14 +1863,21 @@ def write_summary_files(duration_s: float) -> None:
     if en:
         lines += ["### Enrich (geo only)", "", "| ALIVE | DEAD |", "|---|---|",
                   f"| {en['alive']} | {en['dead']} |", ""]
+    rs = SUMMARY.get("residential")
+    if rs:
+        lines += ["### Residential IP check (Step 4)", "",
+                  "| PASS | FAIL | UNKNOWN | Saved |",
+                  "|---|---|---|---|",
+                  f"| {rs['pass']} | {rs['fail']} | {rs['unknown']} | {rs['saved']} |", "",
+                  "PASS rule: `proxy=false` AND `hosting=false` (ip-api.com).", ""]
     try:
         with open(gh, "a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
     except OSError:
         pass
 def prompt_steps() -> set[int] | None:
-    print("\nSelect steps (combine with '+'):\n1 = Source\n2 = Endpoint Test\n3 = Enrich (Geo)")
-    print("\nExamples: 1  |  1+2  |  1+2+3")
+    print("\nSelect steps (combine with '+'):\n1 = Source\n2 = Endpoint Test\n3 = Enrich (Geo)\n4 = Residential IP")
+    print("\nExamples: 1  |  1+2  |  1+2+3  |  1+2+3+4")
     while True:
         try:
             ans = input("Steps to run: ").strip()
@@ -1757,8 +1891,11 @@ def prompt_steps() -> set[int] | None:
         except ValueError as e:
             print(f"  {e}")
             continue
-        if steps & {STEP_ENDPOINT, STEP_ENRICH} and STEP_SOURCE not in steps:
+        if steps & {STEP_ENDPOINT, STEP_ENRICH, STEP_RESIDENTIAL} and STEP_SOURCE not in steps:
             print("  A source step (1) is required when running tests.")
+            continue
+        if STEP_RESIDENTIAL in steps and STEP_ENDPOINT not in steps:
+            print("  Step 4 (residential check) requires Step 2 (endpoint test).")
             continue
         return steps
 def _parse_steps(s: str) -> set[int]:
@@ -1766,10 +1903,10 @@ def _parse_steps(s: str) -> set[int]:
     for t in re.split(r"[+,\s]+", s.strip()):
         if not t:
             continue
-        if t in ("1", "2", "3"):
+        if t in ("1", "2", "3", "4"):
             steps.add(int(t))
         else:
-            raise ValueError(f"Unknown step '{t}' — valid: 1,2,3")
+            raise ValueError(f"Unknown step '{t}' — valid: 1,2,3,4")
     if not steps:
         raise ValueError("No steps given.")
     return steps
@@ -1871,10 +2008,21 @@ def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
                          "failed_urls": 0, "skipped": dict(skipped)}
     return configs
 def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: bool,
-              args: argparse.Namespace) -> list[tuple[str, dict]] | None:
-    label = ("Step 2+3" if do_endpoint and do_enrich else "Step 2" if do_endpoint else "Step 3")
-    log(f"[{label}] " + ("Endpoint + speed probe + Geo enrich (shared xray sessions)"
-        if do_endpoint and do_enrich else "Endpoint + speed probe" if do_endpoint else "Geo enrich"))
+              do_residential: bool, args: argparse.Namespace) -> list[tuple[str, dict]] | None:
+    label = ("Step 2+3+4" if do_endpoint and do_enrich and do_residential
+             else "Step 2+3" if do_endpoint and do_enrich
+             else "Step 2+4" if do_endpoint and do_residential
+             else "Step 2" if do_endpoint
+             else "Step 3+4" if do_enrich and do_residential
+             else "Step 3" if do_enrich
+             else "Step 4")
+    log(f"[{label}] " + ("Endpoint + speed probe + Geo enrich + Residential check (shared xray sessions)"
+        if do_endpoint and do_enrich and do_residential
+        else "Endpoint + speed probe + Residential check (shared xray sessions)" if do_endpoint and do_residential
+        else "Endpoint + speed probe + Geo enrich (shared xray sessions)" if do_endpoint and do_enrich
+        else "Endpoint + speed probe" if do_endpoint
+        else "Geo enrich" if do_enrich
+        else "Residential check"))
     testable, reasons = [], Counter()
     unsupported = invalid = 0
     for u, p in configs:
@@ -1899,6 +2047,9 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
             log("No testable inputs; existing enriched.txt preserved.")
             _write(LOG_DIR / "enrich_checks.txt", [])
             SUMMARY["enrich"] = {"alive": 0, "dead": 0, "skipped": 0, "reasons": dict(reasons)}
+        if do_residential:
+            log("No testable inputs; existing enriched_residential.txt preserved.")
+            SUMMARY["residential"] = {"pass": 0, "fail": 0, "unknown": 0, "saved": 0}
         return []
     if args.batch_count > 1:
         testable = [pair for pair in testable if int(_uri_id(pair[0]), 16) % args.batch_count == args.batch_index]
@@ -1914,14 +2065,17 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                 "self-signed certificates will fail (pip install aioquic)")
     log(f"[{label}] Testing {len(testable)} configs (workers={args.workers})...")
     passed_pairs, enriched_pairs = [], []
+    residential_pairs: list[tuple[str, dict]] = []
     diag_entries, speed_entries, verdicts = [], [], []
     passed = failed = skipped_budget = dead = idx = geo_alive = 0
     transparent = slow = 0
+    residential_pass = residential_fail = residential_unknown = 0
     speed_sum = speed_n = 0.0
     start = time.time()
     with ExitStack() as stack:
         ww = stack.enter_context(LineWriter(ALIVE_DIR / "working.partial.txt")) if do_endpoint else None
         ew = stack.enter_context(LineWriter(ALIVE_DIR / "enriched.partial.txt")) if do_enrich else None
+        rw = stack.enter_context(LineWriter(ALIVE_DIR / "enriched_residential.partial.txt")) if do_residential else None
         live_log = stack.enter_context(LineWriter(LOG_DIR / "endpoint_live.jsonl"))
         ex = stack.enter_context(ThreadPoolExecutor(max_workers=args.workers))
         futures = {}
@@ -1932,7 +2086,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                 if item is None:
                     break
                 uri, p = item
-                futures[ex.submit(test_worker, p, do_endpoint, do_enrich)] = item
+                futures[ex.submit(test_worker, p, do_endpoint, do_enrich, do_residential)] = item
         def completed():
             fill()
             while futures:
@@ -1995,13 +2149,36 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                         dead += 1
                     else:
                         geo_alive += 1
+                if do_residential and outcome.residential is not None:
+                    rr = outcome.residential
+                    if rr.detail:
+                        residential_unknown += 1
+                    elif rr.is_residential:
+                        residential_pass += 1
+                        remark = build_enriched_remark(
+                            outcome.enrich or EnrichResult(country="UN"),
+                            len(residential_pairs) + 1,
+                            outcome.speed,
+                        )
+                        remark = f"{remark}-RES"
+                        res_uri = set_remark(
+                            adjust_uri(uri, p, outcome.mode, outcome.pin),
+                            remark,
+                            p["protocol"],
+                        )
+                        residential_pairs.append((res_uri, {**p, "remark": remark}))
+                        rw.write(res_uri)
+                    else:
+                        residential_fail += 1
                 verdicts.append(Verdict(
                     uri_id=_uri_id(uri), protocol=p.get("protocol", "?"),
                     address=f"{p.get('address', '')}:{p.get('port', '')}",
                     alive=outcome.alive, reason=outcome.reason, detail=outcome.detail,
                     endpoint=outcome.endpoint, latency_ms=outcome.latency_ms, egress_ip=outcome.egress_ip,
                     country=outcome.enrich.country if outcome.enrich else None,
-                    speed=outcome.speed, attempts=outcome.attempts))
+                    speed=outcome.speed,
+                    residential=outcome.residential,
+                    attempts=outcome.attempts))
                 v = verdicts[-1]
                 live_log.write(json.dumps({"id": v.uri_id, "reason": v.reason, "alive": v.alive,
                                            "detail": v.detail, "endpoint": v.endpoint}, ensure_ascii=False))
@@ -2014,6 +2191,8 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                         extra_parts.append(f"TRANSPARENT {transparent}")
                 if do_enrich:
                     extra_parts.append(f"Geo:{geo_alive} Dead:{dead}")
+                if do_residential:
+                    extra_parts.append(f"Res:{residential_pass}")
                 if speed_n:
                     extra_parts.append(f"Avg {speed_sum / speed_n:.0f}KB/s")
                 if skipped_budget:
@@ -2029,7 +2208,8 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
     complete = not partial_mode and not skipped_budget and not STOP.is_set() and not reasons["WORKER_ERROR"]
     SUMMARY["scan_complete"] = complete
     SUMMARY["publishable"] = complete and (passed > 0 if do_endpoint else geo_alive > 0)
-    for enabled, filename in ((do_endpoint, "working"), (do_enrich, "enriched")):
+    for enabled, filename in ((do_endpoint, "working"), (do_enrich, "enriched"),
+                              (do_residential, "enriched_residential")):
         if enabled:
             partial = ALIVE_DIR / f"{filename}.partial.txt"
             if complete and partial.stat().st_size:
@@ -2038,6 +2218,13 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                 log(f"Zero results: {partial}; previous {filename}.txt preserved (inspect logs).")
             else:
                 log(f"Partial scan: {partial}; previous {filename}.txt preserved.")
+    # Per-protocol categorized exports
+    if do_endpoint:
+        _write_protocol_split("working", passed_pairs, complete)
+    if do_enrich:
+        _write_protocol_split("enriched", enriched_pairs, complete)
+    if do_residential:
+        _write_protocol_split("enriched_residential", residential_pairs, complete)
     _endline()
     elapsed = time.time() - start
     verdict_path = LOG_DIR / "endpoint_checks.txt"
@@ -2073,6 +2260,14 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
         log(f"[{label}] Results: {ALIVE_DIR / ('enriched.txt' if complete and enriched_pairs else 'enriched.partial.txt')}  ({len(enriched_pairs)} configs)")
         log(f"[{label}] Diagnostics: {diag_path}")
         SUMMARY["enrich"] = {"alive": geo_alive, "dead": dead, "skipped": skipped_budget, "reasons": dict(reasons)}
+    if do_residential:
+        log(f"[{label}] Residential: PASS {residential_pass}  FAIL {residential_fail}  "
+            f"UNKNOWN {residential_unknown}  ({len(residential_pairs)} saved)")
+        log(f"[{label}] Results: {ALIVE_DIR / ('enriched_residential.txt' if complete and residential_pairs else 'enriched_residential.partial.txt')}")
+        SUMMARY["residential"] = {"pass": residential_pass, "fail": residential_fail,
+                                  "unknown": residential_unknown, "saved": len(residential_pairs)}
+    if do_residential:
+        return residential_pairs
     return enriched_pairs if do_enrich else passed_pairs
 def resolve_steps(args: argparse.Namespace) -> set[int] | None:
     raw = args.steps or os.environ.get("PROXY_STEPS")
@@ -2088,14 +2283,17 @@ def resolve_steps(args: argparse.Namespace) -> set[int] | None:
             log("No steps given — exiting.")
             return None
     elif IN_CI:
-        steps = {STEP_SOURCE, STEP_ENDPOINT, STEP_ENRICH}
-        log("CI detected, no --steps given — defaulting to 1+2+3.")
+        steps = {STEP_SOURCE, STEP_ENDPOINT, STEP_ENRICH, STEP_RESIDENTIAL}
+        log("CI detected, no --steps given — defaulting to 1+2+3+4.")
     else:
         log("Non-interactive and no --steps given.")
-        log("Example:  python proxy_pipeline.py --steps '1+2+3'")
+        log("Example:  python proxy_pipeline.py --steps '1+2+3+4'")
         return None
-    if steps & {STEP_ENDPOINT, STEP_ENRICH} and STEP_SOURCE not in steps:
+    if steps & {STEP_ENDPOINT, STEP_ENRICH, STEP_RESIDENTIAL} and STEP_SOURCE not in steps:
         log("ERROR: a source step (1) is required when running tests.")
+        return None
+    if STEP_RESIDENTIAL in steps and STEP_ENDPOINT not in steps:
+        log("ERROR: Step 4 (residential check) requires Step 2 (endpoint test) to obtain an exit IP.")
         return None
     return steps
 def _resolve_custom_path(arg: str) -> Path:
@@ -2134,6 +2332,8 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         selected += [ALIVE_DIR / "working.txt", LOG_DIR / "speed_test.txt"]
     if STEP_ENRICH in steps:
         selected += [ALIVE_DIR / "enriched.txt", LOG_DIR / "enrich_checks.txt"]
+    if STEP_RESIDENTIAL in steps:
+        selected += [ALIVE_DIR / "enriched_residential.txt"]
     interactive_choice = None
     if not args.custom_file and IS_TTY and not IN_CI and not args.steps and not os.environ.get("PROXY_STEPS"):
         interactive_choice = prompt_source()
@@ -2177,7 +2377,7 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         log("No configs available — aborting.")
         return 1
     current = loaded
-    if steps & {STEP_ENDPOINT, STEP_ENRICH}:
+    if steps & {STEP_ENDPOINT, STEP_ENRICH, STEP_RESIDENTIAL}:
         if not ensure_xray_ready(auto_install=not args.no_install_xray):
             return 1
         if EGRESS_CHECK:
@@ -2189,13 +2389,19 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
                 log("ERROR: no stable direct exit IP; cannot verify egress. Existing outputs preserved.")
                 write_summary_files(time.time() - pipeline_start)
                 return 1
-        result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
+        result = run_tests(
+            current,
+            STEP_ENDPOINT in steps,
+            STEP_ENRICH in steps,
+            STEP_RESIDENTIAL in steps,
+            args,
+        )
         if result is None:
             return 1
         current = result
     write_summary_files(time.time() - pipeline_start)
     log(f"Pipeline complete. Final configs: {len(current)}")
-    return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH} and not SUMMARY.get("publishable") else 0)
+    return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH, STEP_RESIDENTIAL} and not SUMMARY.get("publishable") else 0)
 def _socks4_bridge_self_test(protocol: str) -> bool:  # fix: loopback bridge integration test
     """Fake upstream SOCKS4/4a server + local bridge, exercised via socks5_connect."""
     srv = socket.socket()
@@ -2331,11 +2537,23 @@ def run_self_test() -> int:
     check("socks4 password rejected", bool(s4p) and config_status(s4p)[0] == "unsupported")
     check("socks4 bridge relay", _socks4_bridge_self_test("socks4"))
     check("socks4a bridge relay", _socks4_bridge_self_test("socks4a"))
+    # Residential (Step 4)
+    rr = ResidentialResult(ip="1.2.3.4", is_residential=True, proxy_flag=False,
+                           hosting_flag=False, mobile_flag=False)
+    check("residential dataclass", rr.is_residential and not rr.is_mobile)
+    rr2 = ResidentialResult.make_unknown("api failed")
+    check("residential unknown", not rr2.is_residential and bool(rr2.detail))
+    # Per-protocol categorization
+    check("proto stem vless", uri_protocol_stem("vless://u@h.com:443") == "vless")
+    check("proto stem hy2 -> hysteria2", uri_protocol_stem("hy2://u@h.com:443") == "hysteria2")
+    check("proto stem socks5h -> socks5", uri_protocol_stem("socks5h://1.2.3.4:1080") == "socks5")
+    check("proto stem https -> http", uri_protocol_stem("https://1.2.3.4:8080") == "http")
+    check("proto stem unknown", uri_protocol_stem("garbage") == "unknown")
     print("self-test: " + ("OK" if not failures else "FAILED " + ", ".join(failures)))
     return 0 if not failures else 1
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Proxy config scanner: source -> endpoint test -> geo enrich (no retries).")
-    parser.add_argument("--steps", default=None, help="Step combo, e.g. '1+2+3'. CI default: 1+2+3. Env: PROXY_STEPS.")
+    parser = argparse.ArgumentParser(description="Proxy config scanner: source -> endpoint test -> geo enrich -> residential check (no retries).")
+    parser.add_argument("--steps", default=None, help="Step combo, e.g. '1+2+3+4'. CI default: 1+2+3+4. Env: PROXY_STEPS.")
     parser.add_argument("--custom-file", default=None)
     parser.add_argument("--workers", type=int, default=TEST_WORKERS)
     parser.add_argument("--time-budget", type=float, default=0, help="Minutes; stop gracefully after this (0 = unlimited).")
