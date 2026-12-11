@@ -71,12 +71,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests 'requests[socks]' aioquic cryptography certifi
+          pip install -r requirements.txt
 
       - name: Self-test
         if: ${{ github.event.inputs.self_test == 'true' }}
@@ -92,7 +93,7 @@ jobs:
           IN_BC: ${{ github.event.inputs.batch_count || 1 }}
           IN_BI: ${{ github.event.inputs.batch_index || 0 }}
           IN_TB: ${{ github.event.inputs.time_budget || 0 }}
-          IN_WORKERS: ${{ github.event.inputs.workers || 40 }}
+          IN_WORKERS: ${{ github.event.inputs.workers || 48 }}
           IN_FETCH: ${{ github.event.inputs.fetch_proxy || '' }}
         run: |
           set -euo pipefail
