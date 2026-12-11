@@ -60,7 +60,7 @@ jobs:
       - name: Run pipeline
         id: pipeline
         env:
-          STEPS: ${{ inputs.steps || '1+2+3+4' }}
+          STEPS: ${{ inputs.steps || '1+2+3' }}
           CUSTOM_FILE: ${{ inputs.custom_file || '' }}
           LIMIT: ${{ inputs.limit || 0 }}
           BATCH_COUNT: ${{ inputs.batch_count || 1 }}
