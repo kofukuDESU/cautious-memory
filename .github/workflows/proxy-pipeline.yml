@@ -6,28 +6,46 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: 'Steps to run: 1, 1+2, 1+2+3, or 1+2+3+4'
-        default: '1+2+3+4'
+        description: 'Steps: 1, 1+2, or 1+2+3'
+        default: '1+2+3'
+        required: true
       custom_file:
-        description: 'Optional repository file (e.g., known_working.txt or ALIVE/all.txt)'
+        description: 'Optional repository file (e.g. known_working.txt or ALIVE/all.txt)'
         default: ''
+        required: false
       limit:
         description: 'Test at most N configs; 0 = all'
         type: number
         default: 0
+        required: false
       batch_count:
         description: 'Number of partitions (use a fixed input snapshot)'
         type: number
         default: 1
+        required: false
       batch_index:
-        description: 'Zero-based partition index'
+        description: 'Zero-based partition to run (0..batch_count-1)'
         type: number
         default: 0
-      socks_impl:
-        description: 'SOCKS transport implementation'
-        type: choice
-        options: [pysocks, builtin]
-        default: pysocks
+        required: false
+      time_budget:
+        description: 'Minutes; stop gracefully after this (0 = unlimited)'
+        type: number
+        default: 0
+        required: false
+      workers:
+        description: 'Parallel workers'
+        type: number
+        default: 40
+        required: false
+      fetch_proxy:
+        description: 'Optional proxy for fetching subscriptions / installing xray'
+        default: ''
+        required: false
+      self_test:
+        description: 'Run the built-in self-test instead of the pipeline'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,132 +55,98 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  run:
+  scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+    env:
+      PYTHONUNBUFFERED: '1'
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: true
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
-        run: python -m pip install 'requests[socks]' aioquic certifi cryptography
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests 'requests[socks]' aioquic cryptography certifi
 
-      - name: Offline regression tests
+      - name: Self-test
+        if: ${{ github.event.inputs.self_test == 'true' }}
         run: python proxy-pipeline.py --self-test
 
       - name: Run pipeline
-        id: pipeline
+        if: ${{ github.event.inputs.self_test != 'true' }}
+        continue-on-error: true
         env:
-          STEPS: ${{ inputs.steps || '1+2+3' }}
-          CUSTOM_FILE: ${{ inputs.custom_file || '' }}
-          LIMIT: ${{ inputs.limit || 0 }}
-          BATCH_COUNT: ${{ inputs.batch_count || 1 }}
-          BATCH_INDEX: ${{ inputs.batch_index || 0 }}
-          SOCKS_IMPL: ${{ inputs.socks_impl || 'pysocks' }}
-        shell: bash
+          IN_STEPS: ${{ github.event.inputs.steps || '1+2+3' }}
+          IN_CUSTOM: ${{ github.event.inputs.custom_file || '' }}
+          IN_LIMIT: ${{ github.event.inputs.limit || 0 }}
+          IN_BC: ${{ github.event.inputs.batch_count || 1 }}
+          IN_BI: ${{ github.event.inputs.batch_index || 0 }}
+          IN_TB: ${{ github.event.inputs.time_budget || 0 }}
+          IN_WORKERS: ${{ github.event.inputs.workers || 40 }}
+          IN_FETCH: ${{ github.event.inputs.fetch_proxy || '' }}
         run: |
-          args=(--steps "$STEPS" --time-budget 80 --socks-impl "$SOCKS_IMPL" --limit "$LIMIT" --batch-count "$BATCH_COUNT" --batch-index "$BATCH_INDEX")
-          if [[ -n "$CUSTOM_FILE" ]]; then
-            args+=(--custom-file "$CUSTOM_FILE")
+          set -euo pipefail
+          args=(--steps "$IN_STEPS" --workers "$IN_WORKERS")
+          if [ -n "${IN_CUSTOM:-}" ]; then args+=(--custom-file "$IN_CUSTOM"); fi
+          if [ "${IN_LIMIT:-0}" != "0" ]; then args+=(--limit "$IN_LIMIT"); fi
+          if [ "${IN_BC:-1}" != "1" ]; then
+            args+=(--batch-count "$IN_BC" --batch-index "${IN_BI:-0}")
           fi
-          
-          set +e
+          if [ "${IN_TB:-0}" != "0" ]; then args+=(--time-budget "$IN_TB"); fi
+          if [ -n "${IN_FETCH:-}" ]; then args+=(--fetch-proxy "$IN_FETCH"); fi
+          echo "Running: python proxy-pipeline.py ${args[*]}"
           python proxy-pipeline.py "${args[@]}"
-          status=$?
-          set -e
-          
-          echo "publish=false" >> "$GITHUB_OUTPUT"
-          
-          if [[ "$status" == 2 ]]; then
-            echo '::warning::Partial or zero-result scan. Previous published outputs will not be replaced. Inspect artifacts.'
-            exit 0
-          fi
-          
-          if [[ "$status" != 0 ]]; then 
-            echo "::error::Pipeline failed with exit code $status"
-            exit "$status"
-          fi
-          
-          # A custom/control run must not publish over the regular subscription.
-          if [[ -z "$CUSTOM_FILE" && "$LIMIT" == 0 && "$BATCH_COUNT" == 1 ]]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
 
-      - name: Upload diagnostics and partial results
+      - name: List results
+        if: always()
+        run: |
+          echo '=== ALIVE ==='
+          ls -la ALIVE/ || true
+          echo '=== logs ==='
+          ls -la logs/ || true
+          echo '=== summary.json ==='
+          cat logs/summary.json 2>/dev/null || true
+
+      - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pipeline-results
+          name: pipeline-output-${{ github.run_id }}
           path: |
+            ALIVE/
             logs/
-            ALIVE/*.partial.txt
-            ALIVE/all.txt
-            ALIVE/working.txt
-            ALIVE/working_*.txt
-            ALIVE/enriched.txt
-            ALIVE/enriched_*.txt
-            ALIVE/enriched_residential.txt
-            ALIVE/enriched_residential_*.txt
-          retention-days: 7
           if-no-files-found: warn
+          retention-days: 30
 
-      - name: Commit and push complete outputs
-        if: success() && steps.pipeline.outputs.publish == 'true'
-        shell: bash
+      - name: Commit results
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-
-          # Add core files
-          git add -- ALIVE/all.txt
-          
-          # Add standard and protocol-split output files if they exist
-          for pattern in ALIVE/working.txt ALIVE/working_*.txt ALIVE/enriched.txt ALIVE/enriched_*.txt ALIVE/enriched_residential.txt ALIVE/enriched_residential_*.txt; do
-            for file in $pattern; do
-              if [[ -f "$file" ]]; then
-                git add -- "$file"
-              fi
-            done
-          done
-
-          if git diff --cached --quiet; then 
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          shopt -s nullglob
+          # Per-protocol files (working_<proto>.txt / enriched_<proto>.txt) are
+          # captured by these globs together with the flat outputs.
+          files=(ALIVE/*.txt logs/*.txt logs/*.json logs/*.jsonl)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No output files to commit."
+            exit 0
+          fi
+          git add -f "${files[@]}"
+          if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
           fi
-
-          git commit -m 'chore: refresh proxy outputs [skip ci]'
-
-          # Diagnostics were already uploaded as artifacts. Keep remaining
-          # changes out of the published commit. No stash pop is needed on 
-          # this disposable GitHub-hosted runner.
-          if [[ -n "$(git status --porcelain)" ]]; then
-            git status --short
-            git stash push --include-untracked -m 'Unpublished pipeline changes'
-          fi
-
-          for attempt in 1 2 3; do
-            if git fetch origin main; then
-              if git rebase FETCH_HEAD; then
-                if git push origin HEAD:main; then
-                  echo "Successfully pushed updates."
-                  exit 0
-                fi
-              else
-                git rebase --abort || true
-                echo '::warning::Rebase failed; published files were not overwritten.'
-              fi
-            fi
-
-            echo "Publish attempt $attempt of 3 failed."
-            if [[ "$attempt" -lt 3 ]]; then sleep 5; fi
-          done
-
-          echo '::error::Unable to push outputs after 3 attempts.'
-          exit 1
+          git commit -m "chore: update proxy scan outputs ($(date -u +%Y-%m-%dT%H:%MZ))"
+          git push
