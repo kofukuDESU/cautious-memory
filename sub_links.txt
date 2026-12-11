@@ -44,3 +44,7 @@ https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/ir
 https://raw.githubusercontent.com/MahanKenway/Freedom-V2Ray/main/configs/mix.txt
 https://raw.githubusercontent.com/arg9244/V2R-Subs/HEAD/subs/1000/008.txt
 https://raw.githubusercontent.com/ninjastrikers/Nexus-nodes/main/configs/all.txt
+# http,https,socks5
+https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/all/data.txt
+https://raw.githubusercontent.com/monosans/proxy-list/refs/heads/main/proxies/all.txt
+https://raw.githubusercontent.com/iplocate/free-proxy-list/refs/heads/main/all-proxies.txt
