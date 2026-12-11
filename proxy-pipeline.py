@@ -1,35 +1,43 @@
 #!/usr/bin/env python3
 """Proxy config scanner — simplified, no-retry edition.
-
 Pipeline
-  1 = Source   : subscription URLs (sub_links.txt) and/or a local config file
-  2 = Endpoint : single-pass multi-endpoint HTTPS probes + egress/geo fingerprint
-                 + ONE 100 KB download probe on ONE xray session per config
-  3 = Enrich   : geolocation only (country code). No Gemini / site checks.
-
+1 = Source   : subscription URLs (sub_links.txt) and/or a local config file
+2 = Endpoint : single-pass multi-endpoint HTTPS probes + egress/geo fingerprint
+               + ONE 100 KB download probe on ONE xray session per config
+3 = Enrich   : geolocation only (country code). No Gemini / site checks.
 PASS rule (step 2)
-  * >= 2 DISTINCT endpoints from >= 2 providers answer exactly as expected
-    (single pass, no checkpoint retries).
-  * exit IP differs from this machine's own exit IP.
-  * the full 100 KB probe completes within 3.0 s wall clock (single download,
-    no mirror fallback, no retry). Raw KB/s is logged but NOT gated.
-
+* >= 2 DISTINCT endpoints from >= 2 providers answer exactly as expected
+  (single pass, no checkpoint retries).
+* exit IP differs from this machine's own exit IP.
+* the full 100 KB probe completes within 3.0 s wall clock (single download,
+  no mirror fallback, no retry). Raw KB/s is logged but NOT gated.
 No retries anywhere in the testing path: one xray start attempt, one endpoint
-pass, one speed probe, one node attempt. allowInsecure=1 is honored from the
-first attempt (there is no second chance).
-
+pass, one speed probe, one node attempt.
+Certificates: Xray removed allowInsecure, so for TLS links that set it (and carry
+no pin) the server certificate is fetched first. If it fails normal verification
+its SHA-256 is pinned, and the saved link gets pcs= (pinSHA256= for Hysteria2).
+Pins already in a link (pcs / pinSHA256, vcn) are honored.
 Output (./ALIVE and ./logs)
-  all.txt / working.txt / enriched.txt
-  enriched remark: {flag}-{CC}-{idx}-{speed}KB  (dead in enrich-only: {flag}-{CC}-DEAD-{idx})
-  logs/endpoint_checks.txt, speed_test.txt, enrich_checks.txt, parse_failed.txt, summary.json
-
+all.txt / working.txt / enriched.txt
+enriched remark: {flag}-{CC}-{idx}-{speed}KB  (dead in enrich-only: {flag}-{CC}-DEAD-{idx})
+logs/endpoint_checks.txt, speed_test.txt, enrich_checks.txt, parse_failed.txt, summary.json
 Exit status 2: partial scan, zero results, or otherwise non-publishable scan. Previous
 complete working/enriched outputs are preserved; new results use *.partial.txt.
+Plain proxies: socks5://, socks4://, socks4a://, http://, https:// (host:port
+required, optional user:pass@).
+* socks4/socks4a: Xray's SOCKS outbound speaks only SOCKS5, so a local
+  SOCKS5->SOCKS4 bridge sits between Xray and the proxy.
+* https: TLS to the proxy. An unverifiable certificate is pinned (output gets
+  allowInsecure=1 and pcs=); a proxy that does not speak TLS is tried as plain HTTP
+  (output is rewritten to http://).
+sub_links.txt: http(s) lines are auto-classified (explicit port + no path => proxy,
+otherwise subscription). Force with 'proxy:<uri>' / 'sub:<url>' line prefixes.
 Requires: Python 3.10+, requests; requests[socks] recommended.
+Optional: aioquic, to pin certificates of QUIC links (Hysteria2, XHTTP over h3).
 """
 from __future__ import annotations
-import argparse, base64, io, ipaddress, json, math, os, platform, re, shutil
-import socket, statistics, subprocess, sys, tempfile, threading, time, zipfile
+import argparse, asyncio, base64, io, ipaddress, json, math, os, platform, re, shutil
+import selectors, socket, ssl, statistics, subprocess, sys, tempfile, threading, time, zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from contextlib import ExitStack, contextmanager
@@ -47,7 +55,12 @@ try:
     from urllib3.exceptions import NewConnectionError
 except ImportError as exc:
     raise SystemExit("requests (and urllib3) are required: pip install requests") from exc
-
+try:  # optional: only needed to read certificates of QUIC servers
+    from aioquic.asyncio.client import connect as quic_connect
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.tls import verify_certificate
+except ImportError:
+    quic_connect = None
 SCRIPT_DIR = Path(__file__).resolve().parent
 LINKS_FILE = SCRIPT_DIR / "sub_links.txt"
 ALIVE_DIR = Path("ALIVE")
@@ -73,20 +86,16 @@ ENDPOINT_CONFIRM_ENDPOINTS = 2
 ENDPOINT_CONFIRM_CROSS_ORG = True
 ENDPOINT_BUDGET = 10.0
 TEST_WORKERS = 40
-
 def _registrable_domain(host: str) -> str:
     parts = host.lower().split(".")
     return ".".join(parts[-2:]) if len(parts) >= 2 else host
-
 _ENDPOINT_ORGS = [_registrable_domain(urlsplit(u).hostname or "") for u, _, _ in TEST_ENDPOINTS]
-
 # Single 100 KB probe; PASS = full payload within the wall-clock budget.
 SPEED_TEST_BYTES = 100_000
 SPEED_DEADLINE = 3.0
 SPEED_READ_TIMEOUT = 1.0
 SPEED_CHUNK = 8192
 SPEED_URL = "https://speed.cloudflare.com/__down?bytes=100000"
-
 TRACE_URL = os.environ.get("TRACE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
 GEO_FALLBACK_URLS = ["https://ipinfo.io/country", "https://api.country.is/"]
 GEO_TIMEOUT = 2
@@ -96,6 +105,9 @@ DIRECT_IP_LOCK = threading.Lock()
 DIRECT_IP_COMPUTED = False
 DIRECT_IP_SAMPLES = 3
 STRICT_PARAMS = False
+PROXY_CONNECT_TIMEOUT = 3.0   # TCP connect to a socks4 proxy / certificate probe
+PROXY_HANDSHAKE_TIMEOUT = 3.0 # SOCKS4 reply / TLS handshake
+BRIDGE_IDLE_TIMEOUT = 30.0
 SOCKS_IMPL = "builtin"
 STEP_SOURCE, STEP_ENDPOINT, STEP_ENRICH = 1, 2, 3
 IS_TTY = sys.stdout.isatty()
@@ -105,32 +117,36 @@ DEADLINE: float | None = None
 SUMMARY: dict = {}
 LAST_PARSE_ERROR = ""
 MAX_DECODE_LAYERS = 3
-
 def ensure_dirs() -> None:
     ALIVE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-
 def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
-
 def deadline_exceeded() -> bool:
     return DEADLINE is not None and time.monotonic() >= DEADLINE
-
 class TaskSkipped(Exception):
     pass
-
 def _check_stop() -> None:
     if STOP.is_set() or deadline_exceeded():
         raise TaskSkipped()
-
 def _uri_id(uri: str) -> str:
     import hashlib
     return hashlib.sha256(uri.encode("utf-8")).hexdigest()[:16]
-
 def _sha(data: str) -> str:
     import hashlib
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
-
+def _classify_line(line: str) -> tuple[str, str]:  # fix: force prefixes + testable classification
+    """Return (bucket, value): 'link' (inline proxy) or 'url' (subscription);
+    value strips any proxy:/sub: force prefix."""
+    low = line.lower()
+    if low.startswith("proxy:"):
+        return "link", line[6:].strip()
+    if low.startswith("sub:"):
+        return "url", line[4:].strip()
+    m = CONFIG_RE.search(line)
+    # an http proxy nested inside a subscription URL's query is not an inline link
+    inline = bool(m) and (m.start() == 0 or not m.group(0).lower().startswith("http"))
+    return ("link" if inline else "url"), line
 def load_urls() -> tuple[list[str], list[str]]:
     if not LINKS_FILE.exists():
         raise FileNotFoundError(f"Links file not found: {LINKS_FILE}")
@@ -140,16 +156,15 @@ def load_urls() -> tuple[list[str], list[str]]:
         if not line or line.startswith("#") or line in seen:
             continue
         seen.add(line)
-        (links if CONFIG_RE.search(line) else urls).append(line)
+        bucket, value = _classify_line(line)  # fix: proxy:/sub: escape hatches
+        (links if bucket == "link" else urls).append(value)
     return urls, links
-
 def b64decode_lenient(data: str) -> bytes:
     data = "".join(data.split())
     if not re.fullmatch(r"[A-Za-z0-9+/_-]*={0,2}", data):
         raise ValueError("invalid base64 alphabet")
     data = data.rstrip("=")
     return base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
-
 def normalize_to_text(raw: str) -> str:
     def decode_layers(value: str) -> str:
         text = value.strip().lstrip("\ufeff")
@@ -166,10 +181,8 @@ def normalize_to_text(raw: str) -> str:
         return text if CONFIG_RE.search(text) else value
     text = decode_layers(raw)
     return "\n".join(decode_layers(line) for line in text.splitlines())
-
 _GLUE = ".,;:!?'\""
 _CLOSERS = ")]}"
-
 def sanitize_uri(raw: str) -> str:
     """Parse-aware trim: keep legitimate trailing characters when the link
     already parses; only strip sentence glue / wrapper brackets when needed."""
@@ -188,7 +201,6 @@ def sanitize_uri(raw: str) -> str:
         if parse_config(rebuild(h)) is not None:
             return rebuild(h)
     return rebuild(head.rstrip(_GLUE + _CLOSERS))
-
 def repair_uri(uri: str) -> str: #added from claude to fix ss:// issue that were vmess configs labeled as ss by source
     head, sep, frag = uri.partition("#")
     head = head.replace("&amp;", "&")
@@ -199,7 +211,6 @@ def repair_uri(uri: str) -> str: #added from claude to fix ss:// issue that were
         elif body.startswith(("eyJ", "ew")) and _vmess_json(body.split("?")[0]):
             head = "vmess://" + body
     return head + sep + frag
-
 def extract_configs(text: str) -> list[str]:
     out = []
     for m in CONFIG_RE.finditer(text):
@@ -207,7 +218,6 @@ def extract_configs(text: str) -> list[str]:
         if uri:
             out.append(uri)
     return out
-
 def fetch_once(url: str) -> tuple[bool, str]:
     try:
         with requests.get(url, headers=HEADERS, proxies=FETCH_PROXIES,
@@ -232,13 +242,11 @@ def fetch_once(url: str) -> tuple[bool, str]:
                        else "ValueError: invalid request or response (details redacted)")
     except Exception as e:
         return False, type(e).__name__
-
 def country_flag(code: str) -> str:
     code = (code or "").upper()
     if not re.fullmatch(r"[A-Z]{2}", code):
         return ""
     return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
-
 def set_remark(uri: str, new_remark: str, protocol: str) -> str:
     base = uri.split("#", 1)[0]
     if protocol == "vmess":
@@ -252,12 +260,10 @@ def set_remark(uri: str, new_remark: str, protocol: str) -> str:
             ).decode("ascii")
             return f"vmess://{encoded}"
     return f"{base}#{quote(new_remark, safe='')}"
-
 def canonical_uri(uri: str, p: dict) -> str:
     if p.get("protocol") == "vmess" and p.get("_format") == "json" and not p.get("_external_query"):
         return set_remark(uri, p.get("remark") or "", "vmess")
     return uri
-
 def build_enriched_remark(res: "EnrichResult", idx: int,
                           speed: "SpeedResult | None" = None) -> str:
     cc = (res.country or "UN").upper()
@@ -267,19 +273,27 @@ def build_enriched_remark(res: "EnrichResult", idx: int,
         return f"{head}-DEAD-{idx:03d}"
     tail = f"-{speed.kbps:.0f}KB" if speed is not None and speed.received > 0 else ""
     return f"{head}-{idx:03d}{tail}"
-
 CONFIG_RE = re.compile(
     r"(?<![A-Za-z0-9+.-])(?:vmess|vless|trojan|ssr|ss|hysteria2|hysteria|hy2|hy|tuic5|tuic"
-    r"|wireguard|wg|anytls|socks5h|socks5|socks4a|socks4|socks)://[^\s\"'<>`]+",
+    r"|wireguard|wg|anytls|socks5h|socks5|socks4a|socks4|socks)://[^\s\"'<>`]+"
+    # http/https count as proxies only with an explicit port and no path, so
+    # ordinary web links and subscription URLs are not picked up.
+    r"|(?<![A-Za-z0-9+.=/-])https?://(?:[^\s/@?#\"'<>`]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)"
+    r":[0-9]{1,5}/?(?:\?(?:(?:allowInsecure|insecure|sni|pcs|vcn)=[A-Za-z0-9._,-]*&?)+)?"
+    r"(?:#[^\s\"'<>`]*)?(?![A-Za-z0-9/?&=%:@_-])",
     re.IGNORECASE,
 )
-TESTABLE_SCHEMES = {"vmess", "vless", "trojan", "ss", "hy2", "hysteria2", "socks", "socks5", "socks5h"}
+SOCKS5_SCHEMES = {"socks", "socks5", "socks5h"}
+SOCKS4_SCHEMES = {"socks4", "socks4a"}
+HTTP_SCHEMES = {"http", "https"}
+PLAIN_PROXY_SCHEMES = SOCKS5_SCHEMES | SOCKS4_SCHEMES | HTTP_SCHEMES
+TESTABLE_SCHEMES = {"vmess", "vless", "trojan", "ss", "hy2", "hysteria2"} | PLAIN_PROXY_SCHEMES
 SUPPORTED_SCHEMES = TESTABLE_SCHEMES | {"ssr", "hysteria", "hy", "tuic", "tuic5",
-                                        "wireguard", "wg", "anytls", "socks4", "socks4a"}
+                                        "wireguard", "wg", "anytls"}
 CONNECTION_PARAMS = {
     "type", "security", "sni", "host", "path", "fp", "alpn", "flow", "servicename",
     "pbk", "sid", "spx", "headertype", "mode", "authority", "extra", "encryption",
-    "allowinsecure", "aid", "scy", "obfs", "obfs-password", "plugin", "tls",
+    "allowinsecure", "aid", "scy", "obfs", "obfs-password", "plugin", "tls", "pcs", "vcn",
 }
 PARAM_ALIASES = {
     "publickey": "pbk", "public_key": "pbk", "pubkey": "pbk",
@@ -291,24 +305,21 @@ PARAM_ALIASES = {
     "headertype": "headertype", "header_type": "headertype", "network": "type",
     "allow_insecure": "allowinsecure", "insecure": "allowinsecure",
     "obfs_password": "obfs-password",
+    "pinsha256": "pcs", "pinnedpeercertsha256": "pcs", "verifypeercertbyname": "vcn",
 }
 REMARK_PARAMS = {"remark", "remarks", "ps", "name", "alias", "label"}
 IGNORED_PARAMS = {"tag", "group", "desc", "des", "description", "title", "note", "provider",
                   "uot", "tfo", "mld", "ed", "eh", "up", "down", "udp", "ip", "ipv6", "dns"}
-
 def _q(params: dict, key: str, default: str = "") -> str:
     v = params.get(key)
     return v if isinstance(v, str) and v != "" else default
-
 def _safe_int(value, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     text = str(value).strip()
     return int(text) if re.fullmatch(r"[0-9]{1,10}", text) else default
-
 def _truth(value) -> bool:
     return str(value).lower() in ("1", "true", "yes")
-
 def _as_str(value) -> str:
     if isinstance(value, str):
         return value
@@ -317,7 +328,10 @@ def _as_str(value) -> str:
     if isinstance(value, (list, tuple)):
         return ",".join(_as_str(v) for v in value)
     return str(value)
-
+def clean_pins(value) -> str:
+    """Comma-separated SHA-256 hex digests; malformed entries are discarded."""
+    pins = (re.sub(r"[:\s-]", "", v).lower() for v in _as_str(value).split(","))
+    return ",".join(v for v in pins if re.fullmatch(r"[0-9a-f]{64}", v))
 def normalize_params(raw: dict) -> tuple[dict, set[str]]:
     params, dropped = {}, set()
     for key, values in raw.items():
@@ -340,7 +354,6 @@ def normalize_params(raw: dict) -> tuple[dict, set[str]]:
                 continue
             params[canon] = value
     return params, dropped
-
 def _vmess_json(payload: str) -> dict | None:
     text = unquote(payload)
     for _ in range(MAX_DECODE_LAYERS):
@@ -354,7 +367,6 @@ def _vmess_json(payload: str) -> dict | None:
             continue
         return data if isinstance(data, dict) else None
     return None
-
 def parse_vmess(uri: str) -> dict | None:
     body, _, fragment = uri.split("://", 1)[1].partition("#")
     payload, sep, query = body.partition("?")
@@ -369,7 +381,7 @@ def parse_vmess(uri: str) -> dict | None:
         tls = t if t in ("tls", "reality") else ("tls" if _truth(tls_raw) else "")
         known = {"v","ps","add","address","port","id","aid","scy","net","type","host","path",
                  "tls","sni","alpn","fp","servicename","serviceName","mode","authority",
-                 "allowinsecure","allowInsecure","pbk","sid","spx","extra"}
+                 "allowinsecure","allowInsecure","pbk","sid","spx","extra","pcs","vcn"}
         dropped = {k.lower() for k in data.keys()} - {k.lower() for k in known}
         return {"protocol": "vmess",
                 "address": _as_str(data.get("add") or data.get("address")),
@@ -384,7 +396,9 @@ def parse_vmess(uri: str) -> dict | None:
                 "mode": _as_str(data.get("mode") or ("multi" if network.lower() == "grpc"
                                                      and data.get("type") == "multi" else "")),
                 "authority": _as_str(data.get("authority")),
-                "allowInsecure": _truth(data.get("allowInsecure") or data.get("allowinsecure")),
+                "allowInsecure": _truth(data.get("allowInsecure") or data.get("allowinsecure")
+                                        or data.get("insecure")),
+                "pcs": clean_pins(data.get("pcs")), "vcn": _as_str(data.get("vcn")),
                 "pbk": _as_str(data.get("pbk")), "sid": _as_str(data.get("sid")),
                 "spx": _as_str(data.get("spx")), "extra": data.get("extra"),
                 "_format": "json", "_json": data,
@@ -414,9 +428,9 @@ def parse_vmess(uri: str) -> dict | None:
             "path": _q(params, "path", "/"), "serviceName": _q(params, "servicename"),
             "sni": _q(params, "sni"), "alpn": _q(params, "alpn"), "fp": _q(params, "fp"),
             "allowInsecure": _truth(_q(params, "allowinsecure")),
+            "pcs": clean_pins(_q(params, "pcs")), "vcn": _q(params, "vcn"),
             "remark": unquote(fragment) if fragment else _q(params, "remarks"),
             "_format": "shadowrocket", "_params": params, "_dropped": dropped}
-
 def parse_url_style(uri: str, protocol: str) -> dict | None:
     try:
         p = urlsplit(uri)
@@ -442,17 +456,22 @@ def parse_url_style(uri: str, protocol: str) -> dict | None:
         "authority": _q(params, "authority"), "extra": _q(params, "extra"),
         "encryption": _q(params, "encryption", "none"),
         "allowInsecure": _truth(_q(params, "allowinsecure", "0")),
+        "pcs": clean_pins(_q(params, "pcs")), "vcn": _q(params, "vcn"),
         "obfs": _q(params, "obfs"), "obfsPassword": _q(params, "obfs-password"),
         "_params": params, "_dropped": dropped,
     }
     if protocol in ("hy2", "hysteria2"):
         result["network"] = "hysteria"
         result["uuid"] = unquote(userinfo)
-    if protocol in ("socks", "socks5", "socks5h"):
+    if protocol in PLAIN_PROXY_SCHEMES:
         result["username"] = unquote(p.username or "")
         result["password"] = unquote(p.password or "")
+    if protocol in HTTP_SCHEMES:
+        if p.path not in ("", "/"):
+            return None  # a web page, not a proxy
+        result["network"] = "tcp"
+        result["tls"] = "tls" if protocol == "https" else ""
     return result
-
 def _split_host_port(s: str) -> tuple[str, int]:
     s = s.strip()
     if s.startswith("["):
@@ -469,7 +488,6 @@ def _split_host_port(s: str) -> tuple[str, int]:
     if not _valid_host(host) or not 1 <= n <= 65535:
         raise ValueError("invalid host or port")
     return host, n
-
 def parse_ss(uri: str) -> dict | None:
     try:
         body = uri[len("ss://"):].split("#", 1)[0]
@@ -486,6 +504,7 @@ def parse_ss(uri: str) -> dict | None:
                 "path": _q(params, "path", "") or "/", "fp": _q(params, "fp", ""),
                 "alpn": _q(params, "alpn", ""),
                 "allowInsecure": _truth(_q(params, "allowinsecure", "0")),
+                "pcs": clean_pins(_q(params, "pcs")), "vcn": _q(params, "vcn"),
                 "serviceName": _q(params, "servicename"), "mode": _q(params, "mode"),
                 "extra": _q(params, "extra")}
         if "@" in body:
@@ -510,7 +529,6 @@ def parse_ss(uri: str) -> dict | None:
         return {**base, "address": address, "port": port, "method": method, "password": password}
     except Exception:
         return None
-
 def _valid_host(value) -> bool:
     if not isinstance(value, str) or not value or any(c.isspace() for c in value):
         return False
@@ -525,7 +543,6 @@ def _valid_host(value) -> bool:
         return len(host) <= 253 and all(
             re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
             for part in host.split("."))
-
 def parse_config(uri: str) -> dict | None:
     global LAST_PARSE_ERROR
     LAST_PARSE_ERROR = ""
@@ -548,8 +565,8 @@ def parse_config(uri: str) -> dict | None:
             if scheme in ("hy2", "hysteria2"):
                 return {"protocol": scheme, "remark": unquote(uri.partition("#")[2]), "_opaque": True}
             LAST_PARSE_ERROR = ("UNPARSEABLE_PAYLOAD" if p is None
-                                else "INVALID_HOST" if not _valid_host(p.get("address"))
-                                else "INVALID_PORT")
+                else "INVALID_HOST" if not _valid_host(p.get("address"))
+                else "INVALID_PORT")
             return None
         if scheme in ("vmess", "vless", "trojan"):
             if not isinstance(p.get("uuid"), str) or not p.get("uuid"):
@@ -560,7 +577,6 @@ def parse_config(uri: str) -> dict | None:
     except (TypeError, ValueError, UnicodeError, AttributeError, OverflowError) as e:
         LAST_PARSE_ERROR = str(e)[:120] or type(e).__name__
         return None
-
 def fingerprint(p: dict, uri: str = "") -> tuple:
     if p.get("_opaque"):
         return ("opaque", uri.partition("#")[0])
@@ -579,9 +595,9 @@ def fingerprint(p: dict, uri: str = "") -> tuple:
         _as_str(p.get("fp") or ""), _as_str(p.get("alpn") or "").lower(),
         _as_str(p.get("allowInsecure") or ""), _as_str(p.get("extra") or ""),
         _as_str(p.get("plugin") or ""), _as_str(p.get("obfs") or ""), #Changed by claude
-        _as_str(p.get("obfsPassword") or ""),
+        _as_str(p.get("obfsPassword") or ""), _as_str(p.get("pcs") or ""),
+        _as_str(p.get("vcn") or ""),
     )
-
 def parse_and_dedupe(raw_uris: list[str]) -> tuple[list[tuple[str, dict]], Counter]:
     unique, seen, skipped, failures = [], set(), Counter(), []
     for uri in raw_uris:
@@ -604,7 +620,6 @@ def parse_and_dedupe(raw_uris: list[str]) -> tuple[list[tuple[str, dict]], Count
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     _write(LOG_DIR / "parse_failed.txt", failures)
     return unique, skipped
-
 def build_stream(p: dict) -> dict:
     network = (p.get("network") or "tcp").lower()
     network = {"raw": "tcp", "websocket": "ws", "splithttp": "xhttp"}.get(network, network)
@@ -660,8 +675,11 @@ def build_stream(p: dict) -> dict:
             ts["fingerprint"] = p["fp"]
         if p.get("alpn"):
             ts["alpn"] = [a.strip() for a in str(p["alpn"]).split(",") if a.strip()]
-        if p.get("allowInsecure"):
-            ts["allowInsecure"] = True
+        # never emit allowInsecure: Xray rejects the whole config
+        if p.get("pcs"):
+            ts["pinnedPeerCertSha256"] = p["pcs"]
+        if p.get("vcn"):
+            ts["verifyPeerCertByName"] = p["vcn"]
         stream["tlsSettings"] = ts
     elif tls == "reality":
         rs = {"fingerprint": p.get("fp") or "chrome", "publicKey": p["pbk"]}
@@ -670,7 +688,6 @@ def build_stream(p: dict) -> dict:
                 rs[dst] = p[src]
         stream["realitySettings"] = rs
     return stream
-
 def _outbound_checked(p: dict) -> dict:
     proto = p["protocol"]
     if p.get("_opaque") or proto not in TESTABLE_SCHEMES:
@@ -699,8 +716,8 @@ def _outbound_checked(p: dict) -> dict:
             user.update(alterId=int(p.get("alterId") or 0), security=p.get("security") or "auto")
         else:
             user["encryption"] = p.get("encryption") or "none"
-            if p.get("flow"):
-                user["flow"] = p["flow"]
+        if p.get("flow"):
+            user["flow"] = p["flow"]
         return {"protocol": proto, "settings": {"vnext": [{**server, "users": [user]}]},
                 "streamSettings": stream}
     if proto == "trojan":
@@ -716,20 +733,30 @@ def _outbound_checked(p: dict) -> dict:
         if p.get("tls") != "tls":
             raise ValueError("INVALID_HYSTERIA_SECURITY")
         return {"protocol": "hysteria", "settings": {**server, "version": 2}, "streamSettings": stream}
-    elif proto in ("socks", "socks5", "socks5h"):
+    elif proto in PLAIN_PROXY_SCHEMES:
+        # socks4 never reaches Xray as-is: xray_proxy() points it at the local bridge.
+        if proto in SOCKS4_SCHEMES:  # fix: SOCKS4 has no password auth; userid must be NUL-free
+            if p.get("password"):
+                raise ValueError("UNSUPPORTED_SOCKS4_PASSWORD")
+            if "\x00" in (p.get("username") or ""):
+                raise ValueError("INVALID_AUTH")
         if p.get("username") or p.get("password"):
             server["users"] = [{"user": p.get("username") or "", "pass": p.get("password") or ""}]
-        proto = "socks"
+        if proto in HTTP_SCHEMES:
+            proto = "http"
+            if stream["security"] == "tls":
+                ts = stream["tlsSettings"]
+                ts["alpn"] = ["http/1.1"]
+        else:
+            proto = "socks"
     else:
         raise ValueError("UNSUPPORTED_PROTOCOL")
     return {"protocol": proto, "settings": {"servers": [server]}, "streamSettings": stream}
-
 def build_outbound(p: dict) -> dict | None:
     try:
         return _outbound_checked(p)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
-
 def config_status(p: dict) -> tuple[str, str]:
     try:
         _outbound_checked(p)
@@ -739,14 +766,12 @@ def config_status(p: dict) -> tuple[str, str]:
         return ("unsupported", code) if code.startswith("UNSUPPORTED") else ("invalid", code)
     except (TypeError, KeyError, AttributeError, OverflowError) as e:
         return "invalid", type(e).__name__
-
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
     return port
-
 def wait_port(proc: subprocess.Popen, port: int, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -764,7 +789,6 @@ def wait_port(proc: subprocess.Popen, port: int, timeout: float = 5.0) -> bool:
             return False
         time.sleep(0.05)
     return False
-
 def _terminate(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -777,22 +801,284 @@ def _terminate(proc: subprocess.Popen) -> None:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
-
 @dataclass
 class ProxyHandle:
     ok: bool
     port: int | None = None
     reason: str = ""
     detail: str = ""
-
+    mode: str = ""  # "http": an https:// proxy turned out to be plain HTTP
+    pin: str = ""   # certificate SHA-256 captured by this scan
 def _classify_xray_error(text: str) -> str:
     low = (text or "").lower()
     markers = ("failed to parse", "invalid config", "unknown field", "cannot unmarshal",
                "error unmarshalling", "invalid json", "unsupported", "not found in")
     return "CORE_CONFIG_REJECTED" if any(m in low for m in markers) else "STARTUP_FAILED"
-
+# ---- SOCKS4 bridge: Xray --SOCKS5--> 127.0.0.1 --SOCKS4--> remote proxy ----
+class Socks4Bridge:
+    def __init__(self, p: dict):
+        self.server = (p["address"], int(p["port"]))
+        self.remote_dns = p["protocol"] == "socks4a"
+        self.userid = (p.get("username") or "").encode("utf-8")
+        self.port = 0
+        self._socks: set[socket.socket] = set()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread: threading.Thread | None = None  # fix: guard __exit__ if __enter__ failed
+    def __enter__(self) -> "Socks4Bridge":
+        listener = self._track(socket.socket())
+        try:  # fix: don't leak the listener socket if bind/listen fails
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(32)
+        except OSError:
+            self._drop(listener)
+            raise
+        self._listener = listener
+        listener.settimeout(0.2)
+        self.port = listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+        return self
+    def __exit__(self, *exc) -> bool:
+        with self._lock:
+            self._closed = True
+            socks = list(self._socks)
+            self._socks.clear()
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+        return False
+    def _track(self, sock: socket.socket) -> socket.socket:
+        with self._lock:
+            if self._closed:
+                sock.close()
+                raise OSError("bridge closed")
+            self._socks.add(sock)
+        return sock
+    def _drop(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._socks.discard(sock)
+        sock.close()
+    def _accept(self) -> None:
+        while not self._closed:
+            try:
+                client, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._track(client)
+            except OSError:
+                break
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+    def _serve(self, client: socket.socket) -> None:
+        upstream = None
+        try:
+            client.settimeout(PROXY_CONNECT_TIMEOUT + PROXY_HANDSHAKE_TIMEOUT)
+            host, port = self._read_socks5_request(client)
+            try:
+                upstream = self._track(socket.create_connection(self.server, PROXY_CONNECT_TIMEOUT))
+                self._socks4_connect(upstream, host, port)
+            except (OSError, Socks5Error):
+                client.sendall(b"\x05\x01\x00\x01" + bytes(6))  # general failure
+                return
+            client.sendall(b"\x05\x00\x00\x01" + bytes(6))
+            self._relay(client, upstream)
+        except (OSError, ValueError, KeyError, Socks5Error):
+            pass
+        finally:
+            self._drop(client)
+            if upstream is not None:
+                self._drop(upstream)
+    @staticmethod
+    def _read_socks5_request(client: socket.socket) -> tuple[str, int]:
+        ver, count = _recv_exact(client, 2)
+        _recv_exact(client, count)
+        if ver != 5:
+            raise Socks5Error("not SOCKS5")
+        client.sendall(b"\x05\x00")
+        ver, cmd, _rsv, atyp = _recv_exact(client, 4)
+        if ver != 5 or cmd != 1:
+            raise Socks5Error("only CONNECT is supported")
+        if atyp == 3:
+            host = _recv_exact(client, _recv_exact(client, 1)[0]).decode("ascii")
+        else:
+            size, family = {1: (4, socket.AF_INET), 4: (16, socket.AF_INET6)}[atyp]
+            host = socket.inet_ntop(family, _recv_exact(client, size))
+        return host, int.from_bytes(_recv_exact(client, 2), "big")
+    def _socks4_connect(self, sock: socket.socket, host: str, port: int) -> None:
+        sock.settimeout(PROXY_HANDSHAKE_TIMEOUT)
+        tail = b""
+        try:
+            ip = socket.inet_pton(socket.AF_INET, host)
+        except OSError:
+            if ":" in host:
+                raise Socks5Error("SOCKS4 cannot reach IPv6 targets")
+            if self.remote_dns:  # SOCKS4a: the proxy resolves the name
+                ip, tail = b"\x00\x00\x00\x01", host.encode("ascii") + b"\x00"
+            else:                # SOCKS4: resolve here
+                ip = socket.inet_aton(socket.gethostbyname(host))
+        sock.sendall(b"\x04\x01" + port.to_bytes(2, "big") + ip + self.userid + b"\x00" + tail)
+        reply = _recv_exact(sock, 8)
+        if reply[0] != 0 or reply[1] != 0x5A:
+            raise Socks5Error(f"SOCKS4 CONNECT refused (code {reply[1]})")
+    @staticmethod
+    def _relay(a: socket.socket, b: socket.socket) -> None:
+        a.settimeout(BRIDGE_IDLE_TIMEOUT)
+        b.settimeout(BRIDGE_IDLE_TIMEOUT)
+        with selectors.DefaultSelector() as sel:
+            sel.register(a, selectors.EVENT_READ, b)
+            sel.register(b, selectors.EVENT_READ, a)
+            while sel.get_map():
+                events = sel.select(BRIDGE_IDLE_TIMEOUT)
+                if not events:
+                    return
+                for key, _ in events:
+                    data = key.fileobj.recv(65536)
+                    if data:
+                        key.data.sendall(data)
+                    else:  # half-close: pass EOF on, keep the other direction open
+                        sel.unregister(key.fileobj)
+                        key.data.shutdown(socket.SHUT_WR)
+# ---- certificates: stand-in for the removed allowInsecure ----
+def probe_tls(address: str, port: int, name: str, alpn: list[str]) -> tuple[str, str]:
+    """Return (mode, pin). ("", "") verified or inconclusive TLS; ("", sha256)
+    certificate fails verification; ("http", "") server does not speak TLS.
+    Raises OSError if TCP connect fails."""
+    def handshake(ctx: ssl.SSLContext) -> bytes | None:
+        ctx.set_alpn_protocols(alpn)
+        with socket.create_connection((address, port), PROXY_CONNECT_TIMEOUT) as raw:
+            raw.settimeout(PROXY_HANDSHAKE_TIMEOUT)
+            try:
+                with ctx.wrap_socket(raw, server_hostname=name) as tls:
+                    return tls.getpeercert(binary_form=True)
+            except ssl.SSLCertVerificationError:
+                raise
+            except TimeoutError:
+                return None  # fix: slow TLS handshake is inconclusive, not "plain HTTP"
+            except ssl.SSLError as e:
+                if "timed out" in str(e).lower():
+                    return None
+                return b""  # TCP is up but there is no TLS behind it
+            except OSError:
+                return b""
+    try:
+        der = handshake(ssl.create_default_context())
+    except ssl.SSLCertVerificationError:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        der = handshake(ctx)
+        if der is None:
+            return "", ""
+        return ("", _sha_bytes(der)) if der else ("http", "")
+    if der is None:
+        return "", ""
+    return ("", "") if der else ("http", "")
+def probe_quic(address: str, port: int, name: str) -> str:
+    """Return the pin for a QUIC server whose certificate fails verification, else ""."""
+    from cryptography.hazmat.primitives.serialization import Encoding
+    async def run() -> str:
+        conf = QuicConfiguration(is_client=True, alpn_protocols=["h3"],
+                                 server_name=name, verify_mode=ssl.CERT_NONE)
+        async with quic_connect(address, port, configuration=conf) as client:
+            tls = client._quic.tls  # aioquic has no public accessor
+            cert, chain = tls._peer_certificate, tls._peer_certificate_chain
+            try:
+                import certifi
+                verify_certificate(certificate=cert, chain=chain, server_name=name,
+                                   cafile=certifi.where())
+                return ""
+            except Exception:
+                return _sha_bytes(cert.public_bytes(Encoding.DER))
+    async def bounded() -> str:
+        return await asyncio.wait_for(run(), PROXY_HANDSHAKE_TIMEOUT)
+    return asyncio.run(bounded())
+def uses_quic(p: dict) -> bool:
+    network = (p.get("network") or "").lower()
+    return network == "hysteria" or (network in ("xhttp", "splithttp")
+                                     and _as_str(p.get("alpn")).strip() == "h3")
+def needs_probe(p: dict) -> bool:
+    # fix: respect an explicit verify-by-name (vcn) as well as a pin (pcs)
+    if p.get("pcs") or p.get("vcn") or (p.get("tls") or "").lower() != "tls":
+        return False
+    # https:// is always probed, because many such links are really plain HTTP
+    return p.get("protocol") == "https" or bool(p.get("allowInsecure"))
+def prepare_tls(p: dict) -> tuple[dict, str, str]:
+    """Return (config to run, mode, pin). Raises OSError if a TCP server is down."""
+    if not needs_probe(p):
+        return p, "", ""
+    host = _as_str(p.get("host")).split(",")[0].strip()
+    name = p.get("sni") or (host if p.get("protocol") != "https" else "") or p["address"]
+    mode = pin = ""
+    if uses_quic(p):
+        if quic_connect is not None:
+            try:
+                pin = probe_quic(p["address"], int(p["port"]), name)
+            except Exception:
+                pass  # let Xray try with normal verification
+    else:
+        network = (p.get("network") or "tcp").lower()
+        alpn = [a.strip() for a in _as_str(p.get("alpn")).split(",") if a.strip()]
+        if p.get("protocol") == "https" or network in ("ws", "websocket", "httpupgrade"):
+            alpn = ["http/1.1"]
+        mode, pin = probe_tls(p["address"], int(p["port"]), name, alpn or ["h2", "http/1.1"])
+        if p.get("protocol") != "https":
+            mode = ""  # only plain proxies may be retried without TLS
+    q = dict(p, tls="" if mode == "http" else "tls")
+    if pin:
+        q.update(pcs=pin, vcn="")
+    return q, mode, pin
+def adjust_uri(uri: str, p: dict, mode: str, pin: str) -> str:
+    """Make the saved link describe how the server actually worked."""
+    base, sep, frag = uri.partition("#")
+    if mode == "http":
+        return "http://" + base.split("://", 1)[1].split("?", 1)[0] + sep + frag
+    if not pin:
+        return uri
+    if p.get("protocol") == "vmess" and p.get("_format") == "json":
+        data = dict(_vmess_json(base.split("://", 1)[1].split("?")[0]) or {})
+        data["pcs"] = pin
+        raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return "vmess://" + base64.b64encode(raw).decode("ascii") + sep + frag
+    head, _, query = base.partition("?")
+    keep = [kv for kv in query.split("&") if kv and
+            PARAM_ALIASES.get(kv.split("=")[0].lower(), kv.split("=")[0].lower()) != "pcs"]
+    if p.get("protocol") == "https" and not p.get("allowInsecure"):
+        keep.append("allowInsecure=1")
+    keep.append(("pinSHA256=" if p.get("protocol") in ("hy2", "hysteria2") else "pcs=") + pin)
+    return head + "?" + "&".join(keep) + sep + frag
 @contextmanager
 def xray_proxy(p: dict) -> Iterator[ProxyHandle]:
+    proto = p.get("protocol")
+    if proto in SOCKS4_SCHEMES:
+        with ExitStack() as stack:  # fix: bind failure -> STARTUP_FAILED, not WORKER_ERROR
+            try:
+                bridge = stack.enter_context(Socks4Bridge(p))
+            except OSError as e:
+                yield ProxyHandle(False, reason="STARTUP_FAILED", detail=f"bridge listen failed: {e}")
+                return
+            local = dict(p, protocol="socks5", address="127.0.0.1", port=bridge.port,
+                         username="", password="")
+            with _xray_session(local) as handle:
+                yield handle
+        return
+    try:
+        p, mode, pin = prepare_tls(p)
+    except (OSError, ValueError) as e:
+        yield ProxyHandle(False, reason="PROXY_UNREACHABLE", detail=type(e).__name__)
+        return
+    with _xray_session(p) as handle:
+        handle.mode, handle.pin = mode, pin
+        yield handle
+@contextmanager
+def _xray_session(p: dict) -> Iterator[ProxyHandle]:
     outbound = build_outbound(p)
     if outbound is None:
         yield ProxyHandle(False, reason="UNSUPPORTED")
@@ -837,7 +1123,6 @@ def xray_proxy(p: dict) -> Iterator[ProxyHandle]:
         else:
             detail = "Xray produced no startup diagnostic"
         yield ProxyHandle(False, reason=reason, detail=detail)
-
 def _xray_asset_name() -> str | None:
     system = platform.system()
     machine = platform.machine().lower()
@@ -849,11 +1134,9 @@ def _xray_asset_name() -> str | None:
     if system == "Windows":
         return "Xray-windows-arm64-v8a.zip" if arm else "Xray-windows-64.zip"
     return None
-
 def _sha_bytes(data: bytes) -> str:
     import hashlib
     return hashlib.sha256(data).hexdigest()
-
 def install_xray() -> str | None:
     asset = _xray_asset_name()
     if asset is None:
@@ -885,12 +1168,11 @@ def install_xray() -> str | None:
             member = next(n for n in zf.namelist() if Path(n).name == exe)
             target = BIN_DIR / exe
             target.write_bytes(zf.read(member))
-        target.chmod(0o755)
+            target.chmod(0o755)
     except Exception as e:
         log(f"ERROR: failed to extract xray: {e}")
         return None
     return str(target)
-
 def ensure_xray_ready(auto_install: bool) -> bool:
     global XRAY_BIN, XRAY_VERSION_STR
     cand = os.environ.get("XRAY_BINARY") or XRAY_BIN
@@ -918,10 +1200,8 @@ def ensure_xray_ready(auto_install: bool) -> bool:
     SUMMARY["xray"] = XRAY_VERSION_STR
     log(f"Using {XRAY_VERSION_STR} ({path})")
     return True
-
 class Socks5Error(Exception):
     pass
-
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = b""
     while len(buf) < n:
@@ -930,7 +1210,6 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
             raise Socks5Error("connection closed during SOCKS handshake")
         buf += chunk
     return buf
-
 def socks5_connect(sock: socket.socket, host: str, port: int, timeout: float) -> socket.socket:
     sock.settimeout(timeout)
     sock.sendall(b"\x05\x01\x00")
@@ -968,7 +1247,6 @@ def socks5_connect(sock: socket.socket, host: str, port: int, timeout: float) ->
         raise Socks5Error("bad SOCKS5 address type in reply")
     _recv_exact(sock, 2)
     return sock
-
 def _connect_timeout(conn, fallback: float = 30.0) -> float:
     t = getattr(conn, "timeout", None)
     if hasattr(t, "connect_timeout"):
@@ -979,7 +1257,6 @@ def _connect_timeout(conn, fallback: float = 30.0) -> float:
         return float(t) if t else fallback
     except (TypeError, ValueError):
         return fallback
-
 class _Socks5ConnectionMixin:
     _socks_addr: tuple[str, int] = ("127.0.0.1", 1080)
     def _new_conn(self):
@@ -1001,23 +1278,18 @@ class _Socks5ConnectionMixin:
         except Exception:
             raw.close()
             raise
-
 class Socks5HTTPConnection(_Socks5ConnectionMixin, HTTPConnection):
     def __init__(self, *args, socks_addr=None, **kwargs):
         self._socks_addr = socks_addr or ("127.0.0.1", 1080)
         super().__init__(*args, **kwargs)
-
 class Socks5HTTPSConnection(_Socks5ConnectionMixin, HTTPSConnection):
     def __init__(self, *args, socks_addr=None, **kwargs):
         self._socks_addr = socks_addr or ("127.0.0.1", 1080)
         super().__init__(*args, **kwargs)
-
 class Socks5HTTPConnectionPool(HTTPConnectionPool):
     ConnectionCls = Socks5HTTPConnection
-
 class Socks5HTTPSConnectionPool(HTTPSConnectionPool):
     ConnectionCls = Socks5HTTPSConnection
-
 class Socks5PoolManager(PoolManager):
     def __init__(self, socks_addr, **kwargs):
         self.socks_addr = socks_addr
@@ -1028,7 +1300,6 @@ class Socks5PoolManager(PoolManager):
             request_context = self.connection_pool_kw.copy()
         request_context["socks_addr"] = self.socks_addr
         return super()._new_pool(scheme, host, port, request_context)
-
 class Socks5HTTPAdapter(HTTPAdapter):
     def __init__(self, socks_addr, **kwargs):
         self.socks_addr = tuple(socks_addr)
@@ -1044,7 +1315,6 @@ class Socks5HTTPAdapter(HTTPAdapter):
         except Exception:
             pass
         super().close()
-
 @dataclass
 class Transport:
     session: requests.Session
@@ -1063,7 +1333,6 @@ class Transport:
     def __exit__(self, *exc) -> bool:
         self.close()
         return False
-
 def make_transport(port: int) -> Transport:
     session = requests.Session()
     session.trust_env = False
@@ -1074,14 +1343,12 @@ def make_transport(port: int) -> Transport:
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return Transport(session, None)
-
 def pysocks_available() -> bool:
     try:
         import socks  # noqa: F401
         return True
     except ImportError:
         return False
-
 @dataclass
 class EnrichResult:
     country: str | None = None
@@ -1090,7 +1357,6 @@ class EnrichResult:
     @classmethod
     def make_dead(cls, reason: str) -> "EnrichResult":
         return cls(None, True, reason)
-
 @dataclass
 class SpeedResult:
     kbps: float
@@ -1099,7 +1365,6 @@ class SpeedResult:
     complete: bool
     ttfb: float = 0.0
     throughput: float = 0.0
-
 @dataclass
 class Outcome:
     alive: bool
@@ -1111,7 +1376,8 @@ class Outcome:
     latency_ms: float = 0.0
     egress_ip: str = ""
     attempts: int = 1
-
+    mode: str = ""
+    pin: str = ""
 @dataclass
 class Verdict:
     uri_id: str
@@ -1126,7 +1392,6 @@ class Verdict:
     country: str | None = None
     speed: SpeedResult | None = None
     attempts: int = 1
-
 @dataclass
 class ProbeOutcome:
     ok: bool
@@ -1136,7 +1401,6 @@ class ProbeOutcome:
     status: int | None = None
     latency_ms: float = 0.0
     confirmed: int = 0
-
 def _probe_one(transport: Transport, url: str, expected: int,
                marker: str | None, connect: float, read: float) -> ProbeOutcome:
     started = time.monotonic()
@@ -1160,7 +1424,6 @@ def _probe_one(transport: Transport, url: str, expected: int,
         return ProbeOutcome(False, kind="http", detail="body marker missing",
                             url=url, status=r.status_code, latency_ms=latency)
     return ProbeOutcome(True, url=url, status=r.status_code, latency_ms=latency)
-
 def endpoint_check(transport: Transport) -> ProbeOutcome:
     """Single pass: >= need DISTINCT endpoints from >= 2 providers must agree.
     No checkpoint retries."""
@@ -1194,13 +1457,11 @@ def endpoint_check(transport: Transport) -> ProbeOutcome:
                   f"({len({_ENDPOINT_ORGS[i] for i in confirmed})} provider(s))")
     return ProbeOutcome(False, kind=last.kind, detail=detail, url=last.url, status=last.status,
                         latency_ms=last.latency_ms, confirmed=len(confirmed))
-
 @dataclass
 class TraceInfo:
     ip: str | None = None
     country: str | None = None
     ok: bool = False
-
 def trace_fetch(transport: Transport) -> TraceInfo:
     try:
         r = transport.get(TRACE_URL, timeout=GEO_TIMEOUT)
@@ -1223,7 +1484,6 @@ def trace_fetch(transport: Transport) -> TraceInfo:
     except requests.RequestException:
         pass
     return TraceInfo()
-
 def geo_fallback(transport: Transport) -> str | None:
     for url in GEO_FALLBACK_URLS:
         try:
@@ -1243,7 +1503,6 @@ def geo_fallback(transport: Transport) -> str | None:
         except requests.RequestException:
             continue
     return None
-
 def _one_direct_ip() -> str | None:
     try:
         with requests.Session() as s:
@@ -1259,7 +1518,6 @@ def _one_direct_ip() -> str | None:
     except requests.RequestException:
         return None
     return None
-
 def direct_exit_ip() -> str | None:
     global DIRECT_IP, DIRECT_IP_COMPUTED
     override = os.environ.get("LOCAL_EXIT_IP", "").strip()
@@ -1284,7 +1542,6 @@ def direct_exit_ip() -> str | None:
     if len(seen) > 1:
         log("WARNING: local exit IP rotates (NAT pool) - exit-IP check stays off.")
     return DIRECT_IP
-
 def speed_check(transport: Transport) -> SpeedResult:
     """ONE 100 KB download. PASS = full payload within SPEED_DEADLINE seconds.
     No mirror fallback, no retry. KB/s is informational only."""
@@ -1312,14 +1569,11 @@ def speed_check(transport: Transport) -> SpeedResult:
                        complete=received >= SPEED_TEST_BYTES,
                        ttfb=(first_byte - start) if first_byte else elapsed,
                        throughput=(received / 1000.0) / transfer)
-
 def enrich_geo(transport: Transport, trace: TraceInfo) -> EnrichResult:
     return EnrichResult(country=trace.country or geo_fallback(transport))
-
 def test_worker(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
     _check_stop()
     return _probe_config(p, do_endpoint, do_enrich)
-
 def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
     with xray_proxy(p) as handle:
         if not handle.ok:
@@ -1355,8 +1609,7 @@ def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
             enrich = enrich_geo(transport, trace) if do_enrich else None
             return Outcome(True, enrich=enrich, speed=speed, reason="PASS",
                            endpoint=f"{probe.url} (HTTP {probe.status})", detail=probe.detail,
-                           latency_ms=probe.latency_ms, egress_ip=trace.ip or "")
-
+                           latency_ms=probe.latency_ms, egress_ip=trace.ip or "", mode=handle.mode, pin=handle.pin)
 def _render_bar(prefix: str, done: int, total: int, start: float, extra: str) -> None:
     pct = done / total if total else 1.0
     filled = int(30 * pct)
@@ -1369,12 +1622,10 @@ def _render_bar(prefix: str, done: int, total: int, start: float, extra: str) ->
         return
     sys.stdout.write(f"\r  {prefix} [{bar}] {done}/{total} ({pct * 100:5.1f}%)  {extra}  ETA {eta:4.0f}s\x1b[K")
     sys.stdout.flush()
-
 def _endline() -> None:
     if IS_TTY:
         sys.stdout.write("\n")
         sys.stdout.flush()
-
 def _write(path: Path, uris: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -1384,7 +1635,6 @@ def _write(path: Path, uris: list[str]) -> None:
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
-
 class LineWriter:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1401,7 +1651,6 @@ class LineWriter:
         finally:
             self._f.close()
         return False
-
 def _write_speed_log(path: Path, entries: list[tuple[str, SpeedResult]]) -> None:
     ordered = sorted(entries, key=lambda t: t[1].kbps, reverse=True)
     with path.open("w", encoding="utf-8", newline="\n") as f:
@@ -1411,7 +1660,6 @@ def _write_speed_log(path: Path, entries: list[tuple[str, SpeedResult]]) -> None
                     f"{s.seconds:4.2f}s  ttfb {s.ttfb:4.2f}s  throughput {s.throughput:8.1f} KB/s  {state}\n")
             f.write(f"Config ID: {_uri_id(uri)}\n")
             f.write("-" * 80 + "\n")
-
 def _write_enrich_diagnostics(path: Path, entries: list[tuple[str, EnrichResult, SpeedResult | None]]) -> None:
     with path.open("w", encoding="utf-8", newline="\n") as f:
         for i, (uri, res, speed) in enumerate(entries, 1):
@@ -1424,7 +1672,6 @@ def _write_enrich_diagnostics(path: Path, entries: list[tuple[str, EnrichResult,
             if res.dead:
                 f.write(f"DEAD: {res.detail}\n")
             f.write("-" * 80 + "\n")
-
 def _write_verdicts(path: Path, verdicts: list[Verdict]) -> None:
     with path.open("w", encoding="utf-8", newline="\n") as f:
         for i, v in enumerate(verdicts, 1):
@@ -1443,7 +1690,6 @@ def _write_verdicts(path: Path, verdicts: list[Verdict]) -> None:
             if v.detail:
                 f.write(f"Detail: {v.detail}\n")
             f.write("-" * 80 + "\n")
-
 def write_summary_files(duration_s: float) -> None:
     SUMMARY["duration_s"] = round(duration_s, 1)
     SUMMARY["timestamp_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1484,9 +1730,8 @@ def write_summary_files(duration_s: float) -> None:
             f.write("\n".join(lines) + "\n")
     except OSError:
         pass
-
 def prompt_steps() -> set[int] | None:
-    print("\nSelect steps (combine with '+'):\n  1 = Source\n  2 = Endpoint Test\n  3 = Enrich (Geo)")
+    print("\nSelect steps (combine with '+'):\n1 = Source\n2 = Endpoint Test\n3 = Enrich (Geo)")
     print("\nExamples: 1  |  1+2  |  1+2+3")
     while True:
         try:
@@ -1505,7 +1750,6 @@ def prompt_steps() -> set[int] | None:
             print("  A source step (1) is required when running tests.")
             continue
         return steps
-
 def _parse_steps(s: str) -> set[int]:
     steps = set()
     for t in re.split(r"[+,\s]+", s.strip()):
@@ -1518,9 +1762,8 @@ def _parse_steps(s: str) -> set[int]:
     if not steps:
         raise ValueError("No steps given.")
     return steps
-
 def prompt_source() -> tuple[str, Path | None] | None:
-    print("\nSource:\n  [1] Fetch subscription URLs (sub_links.txt)  (default)\n  [2] Custom config file (.txt)")
+    print("\nSource:\n[1] Fetch subscription URLs (sub_links.txt)  (default)\n[2] Custom config file (.txt)")
     while True:
         try:
             ans = input("Choice [1-2, default 1]: ").strip()
@@ -1533,9 +1776,8 @@ def prompt_source() -> tuple[str, Path | None] | None:
             path = prompt_custom_file()
             return None if path is None else ("custom", path)
         print("  Invalid. Enter 1 or 2.")
-
 def prompt_custom_file() -> Path | None:
-    print(f"\nCustom config file (.txt). Looked up in:\n  {SCRIPT_DIR}")
+    print(f"\nCustom config file (.txt). Looked up in:\n{SCRIPT_DIR}")
     while True:
         try:
             name = input("Filename: ").strip()
@@ -1550,7 +1792,6 @@ def prompt_custom_file() -> Path | None:
             if candidate.exists():
                 return candidate
         print(f"  Not found: {name}")
-
 def run_source_fetch() -> list[tuple[str, dict]] | None:
     log("[Step 1] Fetch")
     try:
@@ -1598,7 +1839,6 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
     SUMMARY["source"] = {"urls": len(urls), "failed_urls": len(failures), "raw": len(raw_uris),
                          "unique": len(unique), "skipped": dict(skipped)}
     return unique
-
 def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
     log(f"[Step 1] Custom config file: {path}")
     try:
@@ -1619,12 +1859,11 @@ def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
     SUMMARY["source"] = {"custom_file": str(path), "raw": len(raw_uris), "unique": len(configs),
                          "failed_urls": 0, "skipped": dict(skipped)}
     return configs
-
 def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: bool,
               args: argparse.Namespace) -> list[tuple[str, dict]] | None:
     label = ("Step 2+3" if do_endpoint and do_enrich else "Step 2" if do_endpoint else "Step 3")
     log(f"[{label}] " + ("Endpoint + speed probe + Geo enrich (shared xray sessions)"
-                         if do_endpoint and do_enrich else "Endpoint + speed probe" if do_endpoint else "Geo enrich"))
+        if do_endpoint and do_enrich else "Endpoint + speed probe" if do_endpoint else "Geo enrich"))
     testable, reasons = [], Counter()
     unsupported = invalid = 0
     for u, p in configs:
@@ -1657,6 +1896,11 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
     partial_mode = args.batch_count > 1 or bool(args.limit)
     SUMMARY["selection"] = {"batch_index": args.batch_index, "batch_count": args.batch_count,
                             "limit": args.limit, "selected": len(testable)}
+    if quic_connect is None:
+        quic = sum(1 for _, p in testable if needs_probe(p) and uses_quic(p))
+        if quic:
+            log(f"[{label}]   WARNING: {quic} QUIC links set allowInsecure; without aioquic those with "
+                "self-signed certificates will fail (pip install aioquic)")
     log(f"[{label}] Testing {len(testable)} configs (workers={args.workers})...")
     passed_pairs, enriched_pairs = [], []
     diag_entries, speed_entries, verdicts = [], [], []
@@ -1703,7 +1947,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     _endline()
                     log(f"[{label}]   ERR id={_uri_id(uri)}: {type(e).__name__}")
                     verdicts.append(Verdict(_uri_id(uri), p.get("protocol", "?"),
-                        f"{p.get('address', '')}:{p.get('port', '')}", False, "WORKER_ERROR", type(e).__name__))
+                                            f"{p.get('address', '')}:{p.get('port', '')}", False, "WORKER_ERROR", type(e).__name__))
                     live_log.write(json.dumps({"id": _uri_id(uri), "reason": "WORKER_ERROR", "alive": False, "detail": type(e).__name__}))
                     continue
                 reasons[outcome.reason] += 1
@@ -1715,7 +1959,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                 if do_endpoint:
                     if outcome.alive:
                         passed += 1
-                        out_uri = canonical_uri(uri, p)
+                        out_uri = adjust_uri(canonical_uri(uri, p), p, outcome.mode, outcome.pin)
                         passed_pairs.append((out_uri, p))
                         ww.write(out_uri)
                     elif outcome.reason == "TRANSPARENT_EGRESS":
@@ -1730,7 +1974,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     res = outcome.enrich
                     idx += 1
                     remark = build_enriched_remark(res, idx, outcome.speed)
-                    new_uri = set_remark(uri, remark, p["protocol"])
+                    new_uri = set_remark(adjust_uri(uri, p, outcome.mode, outcome.pin), remark, p["protocol"])
                     new_p = dict(p)
                     new_p["remark"] = remark
                     enriched_pairs.append((new_uri, new_p))
@@ -1769,8 +2013,8 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
             _endline()
             log(f"[{label}] Interrupted — cancelling queued tasks; running ones finish within their timeouts.")
             ex.shutdown(wait=False, cancel_futures=True)
-    skipped_budget += max(0, len(testable) - done)
-    reasons["SKIPPED"] += skipped_budget
+            skipped_budget += max(0, len(testable) - done)
+            reasons["SKIPPED"] += skipped_budget
     complete = not partial_mode and not skipped_budget and not STOP.is_set() and not reasons["WORKER_ERROR"]
     SUMMARY["scan_complete"] = complete
     SUMMARY["publishable"] = complete and (passed > 0 if do_endpoint else geo_alive > 0)
@@ -1819,7 +2063,6 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
         log(f"[{label}] Diagnostics: {diag_path}")
         SUMMARY["enrich"] = {"alive": geo_alive, "dead": dead, "skipped": skipped_budget, "reasons": dict(reasons)}
     return enriched_pairs if do_enrich else passed_pairs
-
 def resolve_steps(args: argparse.Namespace) -> set[int] | None:
     raw = args.steps or os.environ.get("PROXY_STEPS")
     if raw:
@@ -1844,13 +2087,11 @@ def resolve_steps(args: argparse.Namespace) -> set[int] | None:
         log("ERROR: a source step (1) is required when running tests.")
         return None
     return steps
-
 def _resolve_custom_path(arg: str) -> Path:
     p = Path(arg)
     if not p.exists():
         p = SCRIPT_DIR / arg
     return p
-
 def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
     global FETCH_PROXIES, DEADLINE, ALIVE_DIR, LOG_DIR, STRICT_PARAMS, EGRESS_CHECK, SOCKS_IMPL, DIRECT_IP, DIRECT_IP_COMPUTED
     base = Path(args.out_dir).expanduser() if args.out_dir else Path(".")
@@ -1876,7 +2117,8 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         return 1
     custom = _resolve_custom_path(args.custom_file).resolve() if args.custom_file else None
     selected = [ALIVE_DIR / "all.txt", LOG_DIR / "parse_failed.txt", LOG_DIR / "failed.txt",
-                LOG_DIR / "summary.json", LOG_DIR / "fatal.txt", LOG_DIR / "endpoint_checks.txt", LOG_DIR / "endpoint_live.jsonl"]
+                LOG_DIR / "summary.json", LOG_DIR / "fatal.txt", LOG_DIR / "endpoint_checks.txt",
+                LOG_DIR / "endpoint_live.jsonl"]
     if STEP_ENDPOINT in steps:
         selected += [ALIVE_DIR / "working.txt", LOG_DIR / "speed_test.txt"]
     if STEP_ENRICH in steps:
@@ -1936,14 +2178,63 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
                 log("ERROR: no stable direct exit IP; cannot verify egress. Existing outputs preserved.")
                 write_summary_files(time.time() - pipeline_start)
                 return 1
-        result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
-        if result is None:
-            return 1
-        current = result
+    result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
+    if result is None:
+        return 1
+    current = result
     write_summary_files(time.time() - pipeline_start)
     log(f"Pipeline complete. Final configs: {len(current)}")
     return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH} and not SUMMARY.get("publishable") else 0)
-
+def _socks4_bridge_self_test(protocol: str) -> bool:  # fix: loopback bridge integration test
+    """Fake upstream SOCKS4/4a server + local bridge, exercised via socks5_connect."""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0)); srv.listen(1); srv.settimeout(5)
+    seen = {}
+    def read_cstr(c):
+        out = b""
+        while True:
+            ch = _recv_exact(c, 1)
+            if ch == b"\x00": return out
+            out += ch
+    def upstream():
+        try:
+            c, _ = srv.accept()
+            with c:
+                c.settimeout(5)
+                head = _recv_exact(c, 8)
+                seen["head"] = head
+                seen["userid"] = read_cstr(c)
+                if head[4:7] == b"\x00\x00\x00" and head[7]:
+                    seen["domain"] = read_cstr(c)
+                c.sendall(b"\x00\x5A" + bytes(6))
+                seen["echo"] = c.recv(64)
+                c.sendall(seen["echo"])
+        except (OSError, Socks5Error):
+            pass
+    t = threading.Thread(target=upstream, daemon=True); t.start()
+    target = "93.184.216.34" if protocol == "socks4" else "example.com"
+    p = {"protocol": protocol, "address": "127.0.0.1", "port": srv.getsockname()[1], "username": "tester"}
+    ok = False
+    try:
+        with Socks4Bridge(p) as bridge:
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5) as s:
+                socks5_connect(s, target, 80, 5)
+                s.sendall(b"ping")
+                ok = _recv_exact(s, 4) == b"ping"
+        t.join(timeout=5)
+        head = seen.get("head", b"")
+        ok = (ok and head[:2] == b"\x04\x01" and head[2:4] == (80).to_bytes(2, "big")
+              and seen.get("userid") == b"tester" and seen.get("echo") == b"ping")
+        if protocol == "socks4":
+            ok = ok and head[4:8] == bytes([93, 184, 216, 34])
+        else:
+            ok = ok and head[4:8] == b"\x00\x00\x00\x01" and seen.get("domain") == b"example.com"
+    except Exception:
+        ok = False
+    finally:
+        srv.close()
+    return ok
 def run_self_test() -> int:
     failures = []
     def check(name, cond):
@@ -2004,9 +2295,33 @@ def run_self_test() -> int:
     check("registrable domain", _registrable_domain("www.gstatic.com") == "gstatic.com")
     check("endpoint org diversity", len(set(_ENDPOINT_ORGS)) >= 2)
     check("socks5 present", socks5_connect is not None)
+    for link in ("socks5://66.42.224.229:41679", "socks4://139.255.94.123:57853",
+                 "http://157.10.97.101:8181", "https://84.17.47.149:9002"):
+        q = parse_config(link)
+        check(f"plain proxy {link}", bool(q) and extract_configs(link) == [link]
+              and config_status(q)[0] == "ok")
+    pin = "ab" * 32
+    q = parse_config(f"trojan://pw@h.com:443?pcs={pin}&allowInsecure=1")
+    tls = build_outbound(q)["streamSettings"]["tlsSettings"]
+    check("pcs honored", tls.get("pinnedPeerCertSha256") == pin and "allowInsecure" not in tls)
+    q = parse_config(f"hy2://pw@h.com:443?insecure=1&pinSHA256={':'.join(['AB'] * 32)}")
+    check("pinSHA256 normalized", bool(q) and q.get("pcs") == pin and not needs_probe(q))
+    q = parse_config("hy2://pw@h.com:443?insecure=1#n")
+    check("hy2 pin written",
+          adjust_uri("hy2://pw@h.com:443?insecure=1#n", q, "", pin).endswith(f"pinSHA256={pin}#n"))
+    check("web links ignored", not extract_configs(
+        "https://example.com/sub http://1.2.3.4:2096/sub/abc https://t.me/x"))
+    # fix: new checks for the merged fixes
+    check("sub: forces subscription", _classify_line("sub:https://sub.example.com:8443") == ("url", "https://sub.example.com:8443"))
+    check("proxy: forces link", _classify_line("proxy:http://1.2.3.4:8080?foo=bar") == ("link", "http://1.2.3.4:8080?foo=bar"))
+    check("path sub stays url", _classify_line("https://sub.example.com/api?token=x")[0] == "url")
+    check("vcn skips probe", not needs_probe(parse_config("trojan://pw@h.com:443?vcn=name&allowInsecure=1")))
+    s4p = parse_config("socks4://u:p@1.2.3.4:1080")
+    check("socks4 password rejected", bool(s4p) and config_status(s4p)[0] == "unsupported")
+    check("socks4 bridge relay", _socks4_bridge_self_test("socks4"))
+    check("socks4a bridge relay", _socks4_bridge_self_test("socks4a"))
     print("self-test: " + ("OK" if not failures else "FAILED " + ", ".join(failures)))
     return 0 if not failures else 1
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Proxy config scanner: source -> endpoint test -> geo enrich (no retries).")
     parser.add_argument("--steps", default=None, help="Step combo, e.g. '1+2+3'. CI default: 1+2+3. Env: PROXY_STEPS.")
@@ -2024,7 +2339,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-install-xray", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     return parser
-
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
@@ -2054,6 +2368,5 @@ def main() -> int:
         log(f"Fatal error: {type(e).__name__}: {e}")
         log(f"Traceback logged to: {fatal_log}")
         return 1
-
 if __name__ == "__main__":
     sys.exit(main())
