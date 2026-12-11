@@ -716,8 +716,8 @@ def _outbound_checked(p: dict) -> dict:
             user.update(alterId=int(p.get("alterId") or 0), security=p.get("security") or "auto")
         else:
             user["encryption"] = p.get("encryption") or "none"
-        if p.get("flow"):
-            user["flow"] = p["flow"]
+            if p.get("flow"):
+                user["flow"] = p["flow"]
         return {"protocol": proto, "settings": {"vnext": [{**server, "users": [user]}]},
                 "streamSettings": stream}
     if proto == "trojan":
@@ -978,9 +978,20 @@ def probe_tls(address: str, port: int, name: str, alpn: list[str]) -> tuple[str,
         if der is None:
             return "", ""
         return ("", _sha_bytes(der)) if der else ("http", "")
-    if der is None:
-        return "", ""
+    if der is None:  # handshake timed out: ask the port whether it is a plain proxy
+        return ("http" if speaks_http_proxy(address, port) else ""), ""
     return ("", "") if der else ("http", "")
+def speaks_http_proxy(address: str, port: int) -> bool:
+    """True only for a 200/407 reply to a plaintext CONNECT. A TLS server answers
+    plaintext with 400 or nothing, so a merely slow one is not misread."""
+    try:
+        with socket.create_connection((address, port), PROXY_CONNECT_TIMEOUT) as s:
+            s.settimeout(PROXY_HANDSHAKE_TIMEOUT)
+            s.sendall(b"CONNECT www.gstatic.com:443 HTTP/1.1\r\nHost: www.gstatic.com:443\r\n\r\n")
+            reply = _recv_exact(s, 12)
+        return reply.startswith(b"HTTP/1.") and reply[9:12] in (b"200", b"407")
+    except (OSError, Socks5Error):
+        return False
 def probe_quic(address: str, port: int, name: str) -> str:
     """Return the pin for a QUIC server whose certificate fails verification, else ""."""
     from cryptography.hazmat.primitives.serialization import Encoding
@@ -2013,8 +2024,8 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
             _endline()
             log(f"[{label}] Interrupted — cancelling queued tasks; running ones finish within their timeouts.")
             ex.shutdown(wait=False, cancel_futures=True)
-            skipped_budget += max(0, len(testable) - done)
-            reasons["SKIPPED"] += skipped_budget
+    skipped_budget += max(0, len(testable) - done)
+    reasons["SKIPPED"] += skipped_budget
     complete = not partial_mode and not skipped_budget and not STOP.is_set() and not reasons["WORKER_ERROR"]
     SUMMARY["scan_complete"] = complete
     SUMMARY["publishable"] = complete and (passed > 0 if do_endpoint else geo_alive > 0)
@@ -2178,10 +2189,10 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
                 log("ERROR: no stable direct exit IP; cannot verify egress. Existing outputs preserved.")
                 write_summary_files(time.time() - pipeline_start)
                 return 1
-    result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
-    if result is None:
-        return 1
-    current = result
+        result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
+        if result is None:
+            return 1
+        current = result
     write_summary_files(time.time() - pipeline_start)
     log(f"Pipeline complete. Final configs: {len(current)}")
     return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH} and not SUMMARY.get("publishable") else 0)
