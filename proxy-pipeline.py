@@ -1010,6 +1010,7 @@ def speaks_http_proxy(address: str, port: int) -> bool:
 def probe_quic(address: str, port: int, name: str) -> str:
     """Return the pin for a QUIC server whose certificate fails verification, else ""."""
     from cryptography.hazmat.primitives.serialization import Encoding
+
     async def run() -> str:
         conf = QuicConfiguration(is_client=True, alpn_protocols=["h3"],
                                  server_name=name, verify_mode=ssl.CERT_NONE)
@@ -1023,8 +1024,22 @@ def probe_quic(address: str, port: int, name: str) -> str:
                 return ""
             except Exception:
                 return _sha_bytes(cert.public_bytes(Encoding.DER))
+
     async def bounded() -> str:
+        loop = asyncio.get_running_loop()
+        prev = loop.get_exception_handler()
+
+        def handler(lp, ctx):
+            if isinstance(ctx.get("exception"), ConnectionError):
+                return  # expected teardown noise from aioquic
+            if prev is not None:
+                prev(lp, ctx)
+            else:
+                lp.default_exception_handler(ctx)
+
+        loop.set_exception_handler(handler)
         return await asyncio.wait_for(run(), PROXY_HANDSHAKE_TIMEOUT)
+
     return asyncio.run(bounded())
 def uses_quic(p: dict) -> bool:
     network = (p.get("network") or "").lower()
