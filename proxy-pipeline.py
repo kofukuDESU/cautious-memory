@@ -3,13 +3,13 @@
 Pipeline
 1 = Source   : subscription URLs (sub_links.txt) and/or a local config file
 2 = Endpoint : single-pass multi-endpoint HTTPS probes + egress/geo fingerprint
-               + ONE 100 KB download probe on ONE xray session per config
+               + ONE 300 KB download probe on ONE xray session per config
 3 = Enrich   : geolocation only (country code). No Gemini / site checks.
 PASS rule (step 2)
 * >= 2 DISTINCT endpoints from >= 2 providers answer exactly as expected
   (single pass, no checkpoint retries).
 * exit IP differs from this machine's own exit IP.
-* the full 100 KB probe completes within 3.0 s wall clock (single download,
+* the full 300 KB probe completes within 3.0 s wall clock (single download,
   no mirror fallback, no retry). Raw KB/s is logged but NOT gated.
 No retries anywhere in the testing path: one xray start attempt, one endpoint
 pass, one speed probe, one node attempt.
@@ -92,9 +92,9 @@ def _registrable_domain(host: str) -> str:
     parts = host.lower().split(".")
     return ".".join(parts[-2:]) if len(parts) >= 2 else host
 _ENDPOINT_ORGS = [_registrable_domain(urlsplit(u).hostname or "") for u, _, _ in TEST_ENDPOINTS]
-# Single 100 KB probe; PASS = full payload within the wall-clock budget.
-SPEED_TEST_BYTES = 100_000
-SPEED_DEADLINE = 3.0
+# Single 300 KB probe; PASS = full payload within the wall-clock budget.
+SPEED_TEST_BYTES = 300_000
+SPEED_DEADLINE = 2.0 # 2 sec
 SPEED_READ_TIMEOUT = 1.0
 SPEED_CHUNK = 8192
 SPEED_URL = "https://speed.cloudflare.com/__down?bytes=100000"
@@ -1584,7 +1584,7 @@ def direct_exit_ip() -> str | None:
         log("WARNING: local exit IP rotates (NAT pool) - exit-IP check stays off.")
     return DIRECT_IP
 def speed_check(transport: Transport) -> SpeedResult:
-    """ONE 100 KB download. PASS = full payload within SPEED_DEADLINE seconds.
+    """ONE 300 KB download. PASS = full payload within SPEED_DEADLINE seconds.
     No mirror fallback, no retry. KB/s is informational only."""
     start = time.monotonic()
     received = 0
@@ -1759,7 +1759,7 @@ def write_summary_files(duration_s: float) -> None:
             lines += ["Reasons: " + ", ".join(f"{k}={v}" for k, v in top), ""]
     sp = SUMMARY.get("speed")
     if sp:
-        lines += ["### Download speed (100 KB, 3 s, single probe)", "",
+        lines += ["### Download speed (300 KB, 3 s, single probe)", "",
                   f"- Tested: {sp['tested']} | Full: {sp['complete']} | Within 3s: {sp['within_3s']} | No data: {sp['no_data']}",
                   f"- Avg: {sp['avg_kbps']} KB/s | Median: {sp['median_kbps']} KB/s | Max: {sp['max_kbps']} KB/s", ""]
     en = SUMMARY.get("enrich")
