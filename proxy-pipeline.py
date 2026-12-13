@@ -3,13 +3,14 @@
 Pipeline
 1 = Source   : subscription URLs (sub_links.txt) and/or a local config file
 2 = Endpoint : single-pass multi-endpoint HTTPS probes + egress/geo fingerprint
-               + ONE 300 KB download probe on ONE xray session per config
+               + ONE 200 KB download probe on ONE xray session per config
 3 = Enrich   : geolocation only (country code). No Gemini / site checks.
 PASS rule (step 2)
-* >= 2 DISTINCT endpoints from >= 2 providers answer exactly as expected
-  (single pass, no checkpoint retries).
+* TEST_ENDPOINTS are tried in list order until ENDPOINT_CONFIRM_ENDPOINTS of
+  them answer as expected; the remaining links are not tested. It also stops
+  once the remaining links can no longer reach that number.
 * exit IP differs from this machine's own exit IP.
-* the full 300 KB probe completes within 3.0 s wall clock (single download,
+* the full 200 KB probe completes within 3.0 s wall clock (single download,
   no mirror fallback, no retry). Raw KB/s is logged but NOT gated.
 No retries anywhere in the testing path: one xray start attempt, one endpoint
 pass, one speed probe, one node attempt.
@@ -22,7 +23,8 @@ all.txt / working.txt / enriched.txt
 working_<proto>.txt / enriched_<proto>.txt  (per-protocol splits:
     vmess, vless, trojan, ss, hy2, socks5, socks4, http, ...)
 enriched remark: {flag}-{CC}-{idx}-{speed}KB  (dead in enrich-only: {flag}-{CC}-DEAD-{idx})
-logs/endpoint_checks.txt, speed_test.txt, enrich_checks.txt, parse_failed.txt, summary.json
+logs/endpoint_checks.txt, endpoint_live.jsonl, speed_test.txt, enrich_checks.txt,
+parse_failed.txt, failed.txt, fatal.txt, summary.json
 Exit status 2: partial scan, zero results, or otherwise non-publishable scan. Previous
 complete working/enriched outputs are preserved; new results use *.partial.txt.
 Plain proxies: socks5://, socks4://, socks4a://, http://, https:// (host:port
@@ -38,11 +40,11 @@ Requires: Python 3.10+, requests; requests[socks] recommended.
 Optional: aioquic, to pin certificates of QUIC links (Hysteria2, XHTTP over h3).
 """
 from __future__ import annotations
-import argparse, asyncio, base64, io, ipaddress, json, math, os, platform, re, shutil
+import argparse, asyncio, base64, hashlib, io, ipaddress, json, math, os, platform, re, shutil
 import selectors, socket, ssl, statistics, subprocess, sys, tempfile, threading, time, zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,33 +80,25 @@ HEADERS = {"User-Agent": BROWSER_UA}
 XRAY_BIN = "xray"
 XRAY_VERSION_STR = "unknown"
 XRAY_START_TIMEOUT = 8.0
-XRAY_START_ATTEMPTS = 1
-TEST_ENDPOINTS = [
-    ("https://cp.cloudflare.com/generate_204", 204, None),
-    ("https://www.gstatic.com/generate_204", 204, None),
+TEST_ENDPOINTS = [  # (url, expected status), tried in this order
+    ("https://cp.cloudflare.com/generate_204", 204),
+    ("https://www.gstatic.com/generate_204", 204),
 ]
 TEST_TIMEOUT = (2, 3)
-ENDPOINT_CONFIRM_ENDPOINTS = 1
-ENDPOINT_CONFIRM_CROSS_ORG = True
+ENDPOINT_CONFIRM_ENDPOINTS = 1  # how many links must pass
 ENDPOINT_BUDGET = 10.0
 TEST_WORKERS = 40
-def _registrable_domain(host: str) -> str:
-    parts = host.lower().split(".")
-    return ".".join(parts[-2:]) if len(parts) >= 2 else host
-_ENDPOINT_ORGS = [_registrable_domain(urlsplit(u).hostname or "") for u, _, _ in TEST_ENDPOINTS]
-# Single 300 KB probe; PASS = full payload within the wall-clock budget.
-SPEED_TEST_BYTES = 300_000
-SPEED_DEADLINE = 3.0 # 3 sec
+# Single 200 KB probe; PASS = full payload within the wall-clock budget.
+SPEED_TEST_BYTES = 200_000
+SPEED_DEADLINE = 3.0
 SPEED_READ_TIMEOUT = 1.0
 SPEED_CHUNK = 8192
-SPEED_URL = "https://speed.cloudflare.com/__down?bytes=300000"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=200000"
 TRACE_URL = os.environ.get("TRACE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
 GEO_FALLBACK_URLS = ["https://ipinfo.io/country", "https://api.country.is/"]
 GEO_TIMEOUT = 2
 EGRESS_CHECK = True
 DIRECT_IP: str | None = None
-DIRECT_IP_LOCK = threading.Lock()
-DIRECT_IP_COMPUTED = False
 DIRECT_IP_SAMPLES = 3
 STRICT_PARAMS = False
 PROXY_CONNECT_TIMEOUT = 3.0   # TCP connect to a socks4 proxy / certificate probe
@@ -132,10 +126,8 @@ def _check_stop() -> None:
     if STOP.is_set() or deadline_exceeded():
         raise TaskSkipped()
 def _uri_id(uri: str) -> str:
-    import hashlib
     return hashlib.sha256(uri.encode("utf-8")).hexdigest()[:16]
 def _sha(data: str) -> str:
-    import hashlib
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 def _classify_line(line: str) -> tuple[str, str]:  # fix: force prefixes + testable classification
     """Return (bucket, value): 'link' (inline proxy) or 'url' (subscription);
@@ -153,7 +145,7 @@ def load_urls() -> tuple[list[str], list[str]]:
     if not LINKS_FILE.exists():
         raise FileNotFoundError(f"Links file not found: {LINKS_FILE}")
     urls, links, seen = [], [], set()
-    for raw in LINKS_FILE.read_text(encoding="utf-8").splitlines():
+    for raw in LINKS_FILE.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line in seen:
             continue
@@ -220,6 +212,10 @@ def extract_configs(text: str) -> list[str]:
         if uri:
             out.append(uri)
     return out
+def clean_inline(line: str) -> list[str]:
+    """Inline links from sub_links.txt: repair, and pull links out of surrounding text."""
+    uri = repair_uri(line)
+    return [uri] if parse_config(uri) else extract_configs(line) or [line]
 def fetch_once(url: str) -> tuple[bool, str]:
     try:
         with requests.get(url, headers=HEADERS, proxies=FETCH_PROXIES,
@@ -305,6 +301,7 @@ PLAIN_PROXY_SCHEMES = SOCKS5_SCHEMES | SOCKS4_SCHEMES | HTTP_SCHEMES
 TESTABLE_SCHEMES = {"vmess", "vless", "trojan", "ss", "hy2", "hysteria2"} | PLAIN_PROXY_SCHEMES
 SUPPORTED_SCHEMES = TESTABLE_SCHEMES | {"ssr", "hysteria", "hy", "tuic", "tuic5",
                                         "wireguard", "wg", "anytls"}
+PROTOCOL_BUCKETS = {canonical_protocol_name(s) for s in TESTABLE_SCHEMES}
 CONNECTION_PARAMS = {
     "type", "security", "sni", "host", "path", "fp", "alpn", "flow", "servicename",
     "pbk", "sid", "spx", "headertype", "mode", "authority", "extra", "encryption",
@@ -316,8 +313,8 @@ PARAM_ALIASES = {
     "servername": "sni", "server_name": "sni", "peer": "sni", "fingerprint": "fp",
     "obfsparam": "host", "obfs_param": "host", "obfs-host": "host",
     "alterid": "aid", "alter_id": "aid",
-    "servicename": "servicename", "service_name": "servicename",
-    "headertype": "headertype", "header_type": "headertype", "network": "type",
+    "service_name": "servicename",
+    "header_type": "headertype", "network": "type",
     "allow_insecure": "allowinsecure", "insecure": "allowinsecure",
     "obfs_password": "obfs-password",
     "pinsha256": "pcs", "pinnedpeercertsha256": "pcs", "verifypeercertbyname": "vcn",
@@ -395,9 +392,9 @@ def parse_vmess(uri: str) -> dict | None:
         t = str(tls_raw).strip().lower()
         tls = t if t in ("tls", "reality") else ("tls" if _truth(tls_raw) else "")
         known = {"v","ps","add","address","port","id","aid","scy","net","type","host","path",
-                 "tls","sni","alpn","fp","servicename","serviceName","mode","authority",
-                 "allowinsecure","allowInsecure","pbk","sid","spx","extra","pcs","vcn"}
-        dropped = {k.lower() for k in data.keys()} - {k.lower() for k in known}
+                 "tls","sni","alpn","fp","servicename","mode","authority",
+                 "allowinsecure","pbk","sid","spx","extra","pcs","vcn"}
+        dropped = {k.lower() for k in data} - known
         return {"protocol": "vmess",
                 "address": _as_str(data.get("add") or data.get("address")),
                 "port": _safe_int(data.get("port")), "uuid": _as_str(data.get("id")),
@@ -477,7 +474,6 @@ def parse_url_style(uri: str, protocol: str) -> dict | None:
     }
     if protocol in ("hy2", "hysteria2"):
         result["network"] = "hysteria"
-        result["uuid"] = unquote(userinfo)
     if protocol in PLAIN_PROXY_SCHEMES:
         result["username"] = unquote(p.username or "")
         result["password"] = unquote(p.password or "")
@@ -640,7 +636,7 @@ def build_stream(p: dict) -> dict:
     network = {"raw": "tcp", "websocket": "ws", "splithttp": "xhttp"}.get(network, network)
     tls = (p.get("tls") or "none").lower()
     host, path = p.get("host") or "", p.get("path") or "/"
-    if network not in {"tcp", "ws", "grpc", "h2", "http", "httpupgrade", "xhttp", "hysteria"}:
+    if network not in {"tcp", "ws", "grpc", "httpupgrade", "xhttp", "hysteria"}:
         raise ValueError("UNSUPPORTED_TRANSPORT")
     if tls not in {"none", "tls", "reality"}:
         raise ValueError("UNSUPPORTED_SECURITY")
@@ -650,10 +646,7 @@ def build_stream(p: dict) -> dict:
     if network in {"ws", "httpupgrade"}:
         settings = {"path": path}
         if host:
-            if network == "ws":
-                settings["headers"] = {"Host": host}
-            else:
-                settings["host"] = host
+            settings["host"] = host
         stream["wsSettings" if network == "ws" else "httpupgradeSettings"] = settings
     elif network == "grpc":
         gs = {"serviceName": p.get("serviceName") or ""}
@@ -662,10 +655,6 @@ def build_stream(p: dict) -> dict:
         if p.get("authority"):
             gs["authority"] = p["authority"]
         stream["grpcSettings"] = gs
-    elif network in ("h2", "http"):
-        stream["network"] = "h2"
-        stream["httpSettings"] = {"path": path,
-                                  **({"host": [h.strip() for h in host.split(",") if h.strip()]} if host else {})}
     elif network == "tcp" and p.get("headerType") == "http":
         stream["tcpSettings"] = {"header": {"type": "http", "request": {
             "path": [path], **({"headers": {"Host": [host]}} if host else {})}}}
@@ -703,6 +692,13 @@ def build_stream(p: dict) -> dict:
                 rs[dst] = p[src]
         stream["realitySettings"] = rs
     return stream
+def _is_private_host(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        name = address.lower().rstrip(".")
+        return "." not in name or name.endswith((".lan", ".local", ".localhost", ".internal", ".home.arpa"))
+    return ip.is_private or ip.is_loopback or ip.is_link_local
 def _outbound_checked(p: dict) -> dict:
     proto = p["protocol"]
     if p.get("_opaque") or proto not in TESTABLE_SCHEMES:
@@ -722,6 +718,10 @@ def _outbound_checked(p: dict) -> dict:
     if p.get("extra") and (p.get("network") or "").lower() not in {"xhttp", "splithttp"}:
         raise ValueError("UNSUPPORTED_TRANSPORT_EXTRA")
     stream = build_stream(p)
+    # Xray refuses these outright (vless may use its own "encryption" instead of TLS)
+    if (stream["security"] == "none" and not _is_private_host(p["address"])
+            and (proto == "trojan" or proto == "vless" and (p.get("encryption") or "none") == "none")):
+        raise ValueError("UNSUPPORTED_PLAINTEXT_TO_PUBLIC_ADDRESS")
     server = {"address": p["address"], "port": int(p["port"])}
     if proto in ("vmess", "vless"):
         if not p.get("uuid"):
@@ -824,11 +824,12 @@ class ProxyHandle:
     detail: str = ""
     mode: str = ""  # "http": an https:// proxy turned out to be plain HTTP
     pin: str = ""   # certificate SHA-256 captured by this scan
+CONFIG_ERROR_MARKERS = ("failed to parse", "invalid config", "unknown field", "cannot unmarshal",
+                        "error unmarshalling", "invalid json", "unsupported", "not found in",
+                        "failed to build")
 def _classify_xray_error(text: str) -> str:
     low = (text or "").lower()
-    markers = ("failed to parse", "invalid config", "unknown field", "cannot unmarshal",
-               "error unmarshalling", "invalid json", "unsupported", "not found in")
-    return "CORE_CONFIG_REJECTED" if any(m in low for m in markers) else "STARTUP_FAILED"
+    return "CORE_CONFIG_REJECTED" if any(m in low for m in CONFIG_ERROR_MARKERS) else "STARTUP_FAILED"
 # ---- SOCKS4 bridge: Xray --SOCKS5--> 127.0.0.1 --SOCKS4--> remote proxy ----
 class Socks4Bridge:
     def __init__(self, p: dict):
@@ -1127,38 +1128,35 @@ def _xray_session(p: dict) -> Iterator[ProxyHandle]:
     with tempfile.TemporaryDirectory(prefix="xray_") as tmp:
         cfg_path = Path(tmp) / "c.json"
         err_path = Path(tmp) / "xray.err"
-        last_err = ""
-        for _attempt in range(XRAY_START_ATTEMPTS):
-            if STOP.is_set() or deadline_exceeded():
-                break
-            port = free_port()
-            cfg = {"log": {"loglevel": "warning"},
-                   "inbounds": [{"port": port, "listen": "127.0.0.1",
-                                 "protocol": "socks", "settings": {"udp": False}}],
-                   "outbounds": [outbound]}
-            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-            with err_path.open("wb") as errf:
-                proc = subprocess.Popen([XRAY_BIN, "run", "-c", str(cfg_path)],
-                                        stdout=errf, stderr=subprocess.STDOUT)
-                if wait_port(proc, port, XRAY_START_TIMEOUT):
-                    try:
-                        yield ProxyHandle(True, port=port)
-                    finally:
-                        _terminate(proc)
-                    return
-                _terminate(proc)
-            try:
-                last_err = err_path.read_text(errors="replace")[-400:].strip()
-            except OSError:
-                last_err = ""
+        if STOP.is_set() or deadline_exceeded():
+            yield ProxyHandle(False, reason="STARTUP_FAILED")
+            return
+        port = free_port()
+        cfg = {"log": {"loglevel": "warning"},
+               "inbounds": [{"port": port, "listen": "127.0.0.1",
+                             "protocol": "socks", "settings": {"udp": False}}],
+               "outbounds": [outbound]}
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        with err_path.open("wb") as errf:
+            proc = subprocess.Popen([XRAY_BIN, "run", "-c", str(cfg_path)],
+                                    stdout=errf, stderr=subprocess.STDOUT)
+            if wait_port(proc, port, XRAY_START_TIMEOUT):
+                try:
+                    yield ProxyHandle(True, port=port)
+                finally:
+                    _terminate(proc)
+                return
+            _terminate(proc)
+        try:
+            last_err = err_path.read_text(errors="replace")[-400:].strip()
+        except OSError:
+            last_err = ""
         reason = _classify_xray_error(last_err) if last_err else "STARTUP_FAILED"
         detail = ""
         if last_err:
             low = last_err.lower()
-            known = ("failed to parse", "invalid config", "unknown field", "cannot unmarshal",
-                     "error unmarshalling", "invalid json", "unsupported", "address already in use",
-                     "permission denied", "failed to listen", "failed to build", "invalid user",
-                     "invalid uuid", "not found", "failed to start")
+            known = CONFIG_ERROR_MARKERS + ("address already in use", "permission denied", "failed to listen",
+                                            "invalid user", "invalid uuid", "not found", "failed to start")
             hits = [m for m in known if m in low]
             detail = "Xray reported: " + (", ".join(hits) if hits else "unclassified startup error")
         else:
@@ -1176,7 +1174,6 @@ def _xray_asset_name() -> str | None:
         return "Xray-windows-arm64-v8a.zip" if arm else "Xray-windows-64.zip"
     return None
 def _sha_bytes(data: bytes) -> str:
-    import hashlib
     return hashlib.sha256(data).hexdigest()
 def install_xray() -> str | None:
     asset = _xray_asset_name()
@@ -1416,7 +1413,6 @@ class Outcome:
     endpoint: str = ""
     latency_ms: float = 0.0
     egress_ip: str = ""
-    attempts: int = 1
     mode: str = ""
     pin: str = ""
 @dataclass
@@ -1432,7 +1428,6 @@ class Verdict:
     egress_ip: str = ""
     country: str | None = None
     speed: SpeedResult | None = None
-    attempts: int = 1
 @dataclass
 class ProbeOutcome:
     ok: bool
@@ -1441,9 +1436,8 @@ class ProbeOutcome:
     url: str = ""
     status: int | None = None
     latency_ms: float = 0.0
-    confirmed: int = 0
 def _probe_one(transport: Transport, url: str, expected: int,
-               marker: str | None, connect: float, read: float) -> ProbeOutcome:
+               connect: float, read: float) -> ProbeOutcome:
     started = time.monotonic()
     try:
         r = transport.get(url, timeout=(connect, read), allow_redirects=False)
@@ -1461,43 +1455,38 @@ def _probe_one(transport: Transport, url: str, expected: int,
     if expected == 204 and body:
         return ProbeOutcome(False, kind="http", detail="204 response has a body",
                             url=url, status=r.status_code, latency_ms=latency)
-    if marker and marker not in body.lower():
-        return ProbeOutcome(False, kind="http", detail="body marker missing",
-                            url=url, status=r.status_code, latency_ms=latency)
     return ProbeOutcome(True, url=url, status=r.status_code, latency_ms=latency)
 def endpoint_check(transport: Transport) -> ProbeOutcome:
-    """Single pass: >= need DISTINCT endpoints from >= 2 providers must agree.
-    No checkpoint retries."""
-    need = min(ENDPOINT_CONFIRM_ENDPOINTS, len(TEST_ENDPOINTS))
-    single_provider = len(set(_ENDPOINT_ORGS)) < 2
+    """Try TEST_ENDPOINTS in order until ENDPOINT_CONFIRM_ENDPOINTS of them pass."""
+    need = max(1, min(ENDPOINT_CONFIRM_ENDPOINTS, len(TEST_ENDPOINTS)))
     start = time.monotonic()
     last = ProbeOutcome(False, kind="conn", detail="no endpoint answered")
-    confirmed: dict[int, ProbeOutcome] = {}
+    passed: list[ProbeOutcome] = []
     evidence = []
-    for idx, (url, expected, marker) in enumerate(TEST_ENDPOINTS):
+    for idx, (url, expected) in enumerate(TEST_ENDPOINTS):
+        if len(passed) + len(TEST_ENDPOINTS) - idx < need:
+            break  # the links left cannot reach `need` any more
         if STOP.is_set() or deadline_exceeded():
             return ProbeOutcome(False, kind="stop", detail="stopped | " + " | ".join(evidence))
         remaining = ENDPOINT_BUDGET - (time.monotonic() - start)
         if remaining <= 0:
-            return ProbeOutcome(False, kind="timeout", detail="endpoint time budget exhausted | " + " | ".join(evidence), url=url, confirmed=len(confirmed))
+            return ProbeOutcome(False, kind="timeout", url=url,
+                                detail="endpoint time budget exhausted | " + " | ".join(evidence))
         connect = min(TEST_TIMEOUT[0], remaining)
         read = min(TEST_TIMEOUT[1], max(remaining - connect, 0.5))
-        res = _probe_one(transport, url, expected, marker, connect, read)
-        last = res
+        res = _probe_one(transport, url, expected, connect, read)
         evidence.append(f"{urlsplit(url).hostname}: " + (f"HTTP {res.status} OK" if res.ok else f"{res.kind}: {res.detail}"))
-        if res.ok:
-            confirmed[idx] = res
-            orgs = {_ENDPOINT_ORGS[i] for i in confirmed}
-            if len(confirmed) >= need and (single_provider or not ENDPOINT_CONFIRM_CROSS_ORG or len(orgs) >= 2):
-                best = min(confirmed.values(), key=lambda o: o.latency_ms)
-                return ProbeOutcome(True, url=best.url, status=best.status,
-                                    latency_ms=best.latency_ms, confirmed=len(confirmed), detail=" | ".join(evidence))
-    detail = " | ".join(evidence) or "no endpoint answered"
-    if confirmed:
-        detail = (f"{detail} | corroboration {len(confirmed)}/{need} endpoints "
-                  f"({len({_ENDPOINT_ORGS[i] for i in confirmed})} provider(s))")
+        if not res.ok:
+            last = res
+            continue
+        passed.append(res)
+        if len(passed) >= need:
+            best = min(passed, key=lambda o: o.latency_ms)
+            return ProbeOutcome(True, url=best.url, status=best.status,
+                                latency_ms=best.latency_ms, detail=" | ".join(evidence))
+    detail = " | ".join(evidence) + f" | passed {len(passed)}/{need} required"
     return ProbeOutcome(False, kind=last.kind, detail=detail, url=last.url, status=last.status,
-                        latency_ms=last.latency_ms, confirmed=len(confirmed))
+                        latency_ms=last.latency_ms)
 @dataclass
 class TraceInfo:
     ip: str | None = None
@@ -1560,7 +1549,6 @@ def _one_direct_ip() -> str | None:
         return None
     return None
 def direct_exit_ip() -> str | None:
-    global DIRECT_IP, DIRECT_IP_COMPUTED
     override = os.environ.get("LOCAL_EXIT_IP", "").strip()
     if override:
         try:
@@ -1568,23 +1556,12 @@ def direct_exit_ip() -> str | None:
         except ValueError:
             log("ERROR: invalid LOCAL_EXIT_IP override")
             return None
-    with DIRECT_IP_LOCK:
-        if DIRECT_IP_COMPUTED:
-            return DIRECT_IP
-    seen = set()
-    for _ in range(DIRECT_IP_SAMPLES):
-        ip = _one_direct_ip()
-        if ip:
-            seen.add(ip)
-    stable = len(seen) == 1
-    with DIRECT_IP_LOCK:
-        DIRECT_IP = next(iter(seen)) if stable else None
-        DIRECT_IP_COMPUTED = True
+    seen = {ip for ip in (_one_direct_ip() for _ in range(DIRECT_IP_SAMPLES)) if ip}
     if len(seen) > 1:
         log("WARNING: local exit IP rotates (NAT pool) - exit-IP check stays off.")
-    return DIRECT_IP
+    return seen.pop() if len(seen) == 1 else None
 def speed_check(transport: Transport) -> SpeedResult:
-    """ONE 300 KB download. PASS = full payload within SPEED_DEADLINE seconds.
+    """ONE 200 KB download. PASS = full payload within SPEED_DEADLINE seconds.
     No mirror fallback, no retry. KB/s is informational only."""
     start = time.monotonic()
     received = 0
@@ -1610,12 +1587,8 @@ def speed_check(transport: Transport) -> SpeedResult:
                        complete=received >= SPEED_TEST_BYTES,
                        ttfb=(first_byte - start) if first_byte else elapsed,
                        throughput=(received / 1000.0) / transfer)
-def enrich_geo(transport: Transport, trace: TraceInfo) -> EnrichResult:
-    return EnrichResult(country=trace.country or geo_fallback(transport))
 def test_worker(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
     _check_stop()
-    return _probe_config(p, do_endpoint, do_enrich)
-def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
     with xray_proxy(p) as handle:
         if not handle.ok:
             _check_stop()
@@ -1647,7 +1620,7 @@ def _probe_config(p: dict, do_endpoint: bool, do_enrich: bool) -> Outcome:
                                        f"(need full {SPEED_TEST_BYTES} B within {SPEED_DEADLINE:g}s)"),
                                endpoint=f"{probe.url} (HTTP {probe.status})",
                                latency_ms=probe.latency_ms, egress_ip=trace.ip or "")
-            enrich = enrich_geo(transport, trace) if do_enrich else None
+            enrich = EnrichResult(country=trace.country or geo_fallback(transport)) if do_enrich else None
             return Outcome(True, enrich=enrich, speed=speed, reason="PASS",
                            endpoint=f"{probe.url} (HTTP {probe.status})", detail=probe.detail,
                            latency_ms=probe.latency_ms, egress_ip=trace.ip or "", mode=handle.mode, pin=handle.pin)
@@ -1717,7 +1690,7 @@ def _write_verdicts(path: Path, verdicts: list[Verdict]) -> None:
     with path.open("w", encoding="utf-8", newline="\n") as f:
         for i, v in enumerate(verdicts, 1):
             f.write(f"[{i}] Config ID: {v.uri_id}\n")
-            f.write(f"Protocol: {v.protocol} | Address: {v.address} | Attempts: {v.attempts}\n")
+            f.write(f"Protocol: {v.protocol} | Address: {v.address}\n")
             f.write(f"Verdict: {'ALIVE' if v.alive else 'DEAD'} | Reason: {v.reason}\n")
             if v.endpoint:
                 f.write(f"Endpoint: {v.endpoint} ({v.latency_ms:.0f} ms)\n")
@@ -1759,7 +1732,7 @@ def write_summary_files(duration_s: float) -> None:
             lines += ["Reasons: " + ", ".join(f"{k}={v}" for k, v in top), ""]
     sp = SUMMARY.get("speed")
     if sp:
-        lines += ["### Download speed (300 KB, 3 s, single probe)", "",
+        lines += [f"### Download speed ({SPEED_TEST_BYTES // 1000} KB, {SPEED_DEADLINE:g} s, single probe)", "",
                   f"- Tested: {sp['tested']} | Full: {sp['complete']} | Within 3s: {sp['within_3s']} | No data: {sp['no_data']}",
                   f"- Avg: {sp['avg_kbps']} KB/s | Median: {sp['median_kbps']} KB/s | Max: {sp['max_kbps']} KB/s", ""]
     en = SUMMARY.get("enrich")
@@ -1869,7 +1842,7 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
         raw_uris.extend(extracted)
     if inline:
         log(f"[Step 1]   {len(inline):5d} configs  (inline links from {LINKS_FILE.name})")
-        raw_uris.extend(inline)
+        raw_uris.extend(u for line in inline for u in clean_inline(line))
     unique, skipped = parse_and_dedupe(raw_uris)
     log(f"[Step 1] Total: {len(raw_uris)}  Unique: {len(unique)}")
     if skipped:
@@ -1909,7 +1882,7 @@ def run_source_custom(path: Path) -> list[tuple[str, dict]] | None:
                          "failed_urls": 0, "skipped": dict(skipped)}
     return configs
 def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: bool,
-              args: argparse.Namespace) -> list[tuple[str, dict]] | None:
+              args: argparse.Namespace) -> list[tuple[str, dict]]:
     label = ("Step 2+3" if do_endpoint and do_enrich else "Step 2" if do_endpoint else "Step 3")
     log(f"[{label}] " + ("Endpoint + speed probe + Geo enrich (shared xray sessions)"
         if do_endpoint and do_enrich else "Endpoint + speed probe" if do_endpoint else "Geo enrich"))
@@ -2035,9 +2008,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     idx += 1
                     remark = build_enriched_remark(res, idx, outcome.speed)
                     new_uri = set_remark(adjust_uri(uri, p, outcome.mode, outcome.pin), remark, p["protocol"])
-                    new_p = dict(p)
-                    new_p["remark"] = remark
-                    enriched_pairs.append((new_uri, new_p))
+                    enriched_pairs.append((new_uri, p))
                     ew.write(new_uri)
                     enriched_by_proto[canonical_protocol_name(p.get("protocol", ""))].append(new_uri)
                     diag_entries.append((uri, res, outcome.speed))
@@ -2051,7 +2022,7 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                     alive=outcome.alive, reason=outcome.reason, detail=outcome.detail,
                     endpoint=outcome.endpoint, latency_ms=outcome.latency_ms, egress_ip=outcome.egress_ip,
                     country=outcome.enrich.country if outcome.enrich else None,
-                    speed=outcome.speed, attempts=outcome.attempts))
+                    speed=outcome.speed))
                 v = verdicts[-1]
                 live_log.write(json.dumps({"id": v.uri_id, "reason": v.reason, "alive": v.alive,
                                            "detail": v.detail, "endpoint": v.endpoint}, ensure_ascii=False))
@@ -2079,10 +2050,12 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
     complete = not partial_mode and not skipped_budget and not STOP.is_set() and not reasons["WORKER_ERROR"]
     SUMMARY["scan_complete"] = complete
     SUMMARY["publishable"] = complete and (passed > 0 if do_endpoint else geo_alive > 0)
+    # A file is published only by a complete scan that found at least one live node.
+    good = {"working": passed, "enriched": geo_alive}
     for enabled, filename in ((do_endpoint, "working"), (do_enrich, "enriched")):
         if enabled:
             partial = ALIVE_DIR / f"{filename}.partial.txt"
-            if complete and partial.stat().st_size:
+            if complete and good[filename]:
                 os.replace(partial, ALIVE_DIR / f"{filename}.txt")
             elif complete:
                 log(f"Zero results: {partial}; previous {filename}.txt preserved (inspect logs).")
@@ -2090,25 +2063,25 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                 log(f"Partial scan: {partial}; previous {filename}.txt preserved.")
     _endline()
     # --- Per-protocol split exports ---
-    for prefix, groups in ((("working", working_by_proto) if do_endpoint else (None, None)),
-                           (("enriched", enriched_by_proto) if do_enrich else (None, None))):
-        if groups is None or not groups:
+    for prefix, groups in (("working", working_by_proto), ("enriched", enriched_by_proto)):
+        if not groups:  # also covers a step that did not run
             continue
-        counts: dict[str, int] = {}
-        for proto in sorted(groups):
-            uris = groups[proto]
-            if not uris:
-                continue
-            counts[proto] = len(uris)
+        publish = complete and good[prefix] > 0
+        for proto, uris in sorted(groups.items()):
             proto_partial = ALIVE_DIR / f"{prefix}_{proto}.partial.txt"
             _write(proto_partial, uris)
-            if complete:
+            if publish:
                 os.replace(proto_partial, ALIVE_DIR / f"{prefix}_{proto}.txt")
                 log(f"[{label}]   {prefix}_{proto}.txt: {len(uris)} configs")
             else:
-                log(f"[{label}]   {prefix}_{proto}.partial.txt: {len(uris)} configs (partial)")
-        if counts:
-            SUMMARY[f"{prefix}_by_protocol"] = counts
+                log(f"[{label}]   {prefix}_{proto}.partial.txt: {len(uris)} configs (not published)")
+        if publish:  # remove files of protocols that have no result this time
+            for proto in sorted(PROTOCOL_BUCKETS - groups.keys()):
+                stale = ALIVE_DIR / f"{prefix}_{proto}.txt"
+                if stale.exists():
+                    stale.unlink()
+                    log(f"[{label}]   removed stale {stale.name}")
+        SUMMARY[f"{prefix}_by_protocol"] = {k: len(v) for k, v in sorted(groups.items())}
     elapsed = time.time() - start
     verdict_path = LOG_DIR / "endpoint_checks.txt"
     _write_verdicts(verdict_path, verdicts)
@@ -2133,14 +2106,14 @@ def run_tests(configs: list[tuple[str, dict]], do_endpoint: bool, do_enrich: boo
                             "median_kbps": round(statistics.median(oks), 1) if oks else 0.0,
                             "max_kbps": round(max(oks), 1) if oks else 0.0}
         sp = SUMMARY["speed"]
-        log(f"[{label}] Speed (100KB/3s single): avg {sp['avg_kbps']}  median {sp['median_kbps']}  "
+        log(f"[{label}] Speed ({SPEED_TEST_BYTES // 1000}KB/{SPEED_DEADLINE:g}s single): avg {sp['avg_kbps']}  median {sp['median_kbps']}  "
             f"max {sp['max_kbps']} KB/s  |  full {full}/{len(speed_entries)}  within-3s {within}  no-data {no_data}")
         log(f"[{label}] Speed log: {speed_path}")
     if do_enrich:
         diag_path = LOG_DIR / "enrich_checks.txt"
         _write_enrich_diagnostics(diag_path, diag_entries)
         log(f"[{label}] Geo: ALIVE {geo_alive}  DEAD {dead}  ({elapsed:.0f}s)")
-        log(f"[{label}] Results: {ALIVE_DIR / ('enriched.txt' if complete and enriched_pairs else 'enriched.partial.txt')}  ({len(enriched_pairs)} configs)")
+        log(f"[{label}] Results: {ALIVE_DIR / ('enriched.txt' if complete and geo_alive else 'enriched.partial.txt')}  ({len(enriched_pairs)} configs)")
         log(f"[{label}] Diagnostics: {diag_path}")
         SUMMARY["enrich"] = {"alive": geo_alive, "dead": dead, "skipped": skipped_budget, "reasons": dict(reasons)}
     return enriched_pairs if do_enrich else passed_pairs
@@ -2162,7 +2135,7 @@ def resolve_steps(args: argparse.Namespace) -> set[int] | None:
         log("CI detected, no --steps given — defaulting to 1+2+3.")
     else:
         log("Non-interactive and no --steps given.")
-        log("Example:  python proxy_pipeline.py --steps '1+2+3'")
+        log(f"Example:  python {Path(__file__).name} --steps '1+2+3'")
         return None
     if steps & {STEP_ENDPOINT, STEP_ENRICH} and STEP_SOURCE not in steps:
         log("ERROR: a source step (1) is required when running tests.")
@@ -2174,7 +2147,7 @@ def _resolve_custom_path(arg: str) -> Path:
         p = SCRIPT_DIR / arg
     return p
 def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
-    global FETCH_PROXIES, DEADLINE, ALIVE_DIR, LOG_DIR, STRICT_PARAMS, EGRESS_CHECK, SOCKS_IMPL, DIRECT_IP, DIRECT_IP_COMPUTED
+    global FETCH_PROXIES, DEADLINE, ALIVE_DIR, LOG_DIR, STRICT_PARAMS, EGRESS_CHECK, SOCKS_IMPL, DIRECT_IP
     base = Path(args.out_dir).expanduser() if args.out_dir else Path(".")
     ALIVE_DIR = base / "ALIVE"
     LOG_DIR = base / "logs"
@@ -2188,7 +2161,6 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
     EGRESS_CHECK = not args.no_egress_check
     STRICT_PARAMS = args.strict_params
     DIRECT_IP = None
-    DIRECT_IP_COMPUTED = False
     SOCKS_IMPL = ("pysocks" if pysocks_available() else "builtin") if args.socks_impl == "auto" else args.socks_impl
     log(f"SOCKS transport: {SOCKS_IMPL}")
     if STEP_ENDPOINT in steps:
@@ -2197,13 +2169,12 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         log("ERROR: --socks-impl pysocks needs PySocks (pip install 'requests[socks]').")
         return 1
     custom = _resolve_custom_path(args.custom_file).resolve() if args.custom_file else None
-    selected = [ALIVE_DIR / "all.txt", LOG_DIR / "parse_failed.txt", LOG_DIR / "failed.txt",
-                LOG_DIR / "summary.json", LOG_DIR / "fatal.txt", LOG_DIR / "endpoint_checks.txt",
-                LOG_DIR / "endpoint_live.jsonl"]
+    run_logs = ["parse_failed.txt", "failed.txt", "summary.json", "fatal.txt",
+                "endpoint_checks.txt", "endpoint_live.jsonl"]
     if STEP_ENDPOINT in steps:
-        selected += [ALIVE_DIR / "working.txt", LOG_DIR / "speed_test.txt"]
+        run_logs.append("speed_test.txt")
     if STEP_ENRICH in steps:
-        selected += [ALIVE_DIR / "enriched.txt", LOG_DIR / "enrich_checks.txt"]
+        run_logs.append("enrich_checks.txt")
     interactive_choice = None
     if not args.custom_file and IS_TTY and not IN_CI and not args.steps and not os.environ.get("PROXY_STEPS"):
         interactive_choice = prompt_source()
@@ -2211,14 +2182,13 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
             return 1
         if interactive_choice[0] == "custom" and interactive_choice[1]:
             custom = interactive_choice[1].resolve()
-    for output in selected:
+    for output in (LOG_DIR / name for name in run_logs):  # clear the last run's logs
         try:
             if custom is not None and custom == output.resolve():
                 continue
         except OSError:
             pass
-        if output.parent == LOG_DIR:
-            output.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
     fetch_proxy = args.fetch_proxy or os.environ.get("FETCH_PROXY") or ""
     if fetch_proxy:
         if fetch_proxy.lower().startswith("socks") and not pysocks_available():
@@ -2251,18 +2221,14 @@ def run_pipeline(args: argparse.Namespace, steps: set[int]) -> int:
         if not ensure_xray_ready(auto_install=not args.no_install_xray):
             return 1
         if EGRESS_CHECK:
-            ip = direct_exit_ip()
-            DIRECT_IP = ip
-            if ip:
-                log(f"Exit-IP check active (local exit IP {ip})")
+            DIRECT_IP = direct_exit_ip()
+            if DIRECT_IP:
+                log(f"Exit-IP check active (local exit IP {DIRECT_IP})")
             else:
                 log("ERROR: no stable direct exit IP; cannot verify egress. Existing outputs preserved.")
                 write_summary_files(time.time() - pipeline_start)
                 return 1
-        result = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
-        if result is None:
-            return 1
-        current = result
+        current = run_tests(current, STEP_ENDPOINT in steps, STEP_ENRICH in steps, args)
     write_summary_files(time.time() - pipeline_start)
     log(f"Pipeline complete. Final configs: {len(current)}")
     return 130 if STOP.is_set() else (2 if steps & {STEP_ENDPOINT, STEP_ENRICH} and not SUMMARY.get("publishable") else 0)
@@ -2316,6 +2282,84 @@ def _socks4_bridge_self_test(protocol: str) -> bool:  # fix: loopback bridge int
     finally:
         srv.close()
     return ok
+def _self_test_endpoints(check) -> None:
+    saved = {k: globals()[k] for k in ("_probe_one", "TEST_ENDPOINTS", "ENDPOINT_CONFIRM_ENDPOINTS")}
+    calls: list[str] = []
+    def run(need: int, results: str) -> tuple[bool, int]:
+        """results: one '1' (pass) or '0' (fail) per link; returns (ok, links tested)."""
+        calls.clear()
+        urls = [f"https://e{i}.test/" for i in range(len(results))]
+        def fake(_transport, url, *_):
+            calls.append(url)
+            ok = results[urls.index(url)] == "1"
+            return ProbeOutcome(ok, kind="" if ok else "conn", url=url, status=204 if ok else None)
+        globals().update(_probe_one=fake, TEST_ENDPOINTS=[(u, 204) for u in urls],
+                         ENDPOINT_CONFIRM_ENDPOINTS=need)
+        return endpoint_check(None).ok, len(calls)
+    try:
+        check("need 1: first link enough", run(1, "1111") == (True, 1))
+        check("need 1: falls through to next link", run(1, "0100") == (True, 2))
+        check("need 2: links 1+3, link 4 skipped", run(2, "1011") == (True, 3))
+        check("need 2 of 2: stops at first failure", run(2, "01") == (False, 1))
+        check("need 2 of 4: stops when unreachable", run(2, "0001") == (False, 3))
+    finally:
+        globals().update(saved)
+def _self_test_inputs(check) -> None:
+    for line in ("Server1: trojan://pw@h.com:443", "trojan://pw@h.com:443 fast node"):
+        check(f"inline cleanup {line}", clean_inline(line) == ["trojan://pw@h.com:443"])
+    q = parse_config(clean_inline("vless://u@h.com:443?type=ws&amp;security=tls")[0])
+    check("inline &amp; keeps TLS", bool(q) and q.get("tls") == "tls")
+    def status(link: str) -> str:
+        q = parse_config(link)
+        return config_status(q)[0] if q else "unparsed"
+    check("h2 unsupported", status("vless://u@h.com:443?type=h2&security=tls") == "unsupported")
+    check("plain vless public unsupported", status("vless://u@h.com:80?type=ws") == "unsupported")
+    check("plain trojan public unsupported", status("trojan://pw@8.8.8.8:443?security=none") == "unsupported")
+    check("plain vless private allowed", status("vless://u@127.0.0.1:80?type=ws") == "ok")
+    check("build error is a core rejection",
+          _classify_xray_error("failed to build outbound config") == "CORE_CONFIG_REJECTED")
+    saved = LINKS_FILE
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "links.txt"
+        path.write_text("\ufeff# comment\nhttps://example.com/sub\n", encoding="utf-8")
+        try:
+            globals()["LINKS_FILE"] = path
+            check("BOM ignored", load_urls() == (["https://example.com/sub"], []))
+        finally:
+            globals()["LINKS_FILE"] = saved
+def _self_test_publishing(check) -> None:
+    saved = {k: globals()[k] for k in ("ALIVE_DIR", "LOG_DIR", "test_worker")}
+    saved_summary = dict(SUMMARY)
+    links = ["trojan://pw@h.com:443", "vless://u@g.com:443?security=tls"]
+    configs = [(u, parse_config(u)) for u in links]
+    args = argparse.Namespace(batch_count=1, batch_index=0, limit=0, workers=2)
+    def run(outcomes: dict, do_endpoint: bool, do_enrich: bool) -> None:
+        globals()["test_worker"] = lambda p, *_: outcomes[p["protocol"]]
+        with redirect_stdout(io.StringIO()):
+            run_tests(configs, do_endpoint, do_enrich, args)
+    ok, bad = Outcome(True), Outcome(False, reason="ENDPOINT_FAILED")
+    dead = Outcome(False, enrich=EnrichResult.make_dead("x"), reason="ENDPOINT_FAILED")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            alive = Path(tmp) / "ALIVE"
+            globals().update(ALIVE_DIR=alive, LOG_DIR=Path(tmp) / "logs")
+            ensure_dirs()
+            run({"trojan": ok, "vless": ok}, True, False)
+            check("per-protocol file written", (alive / "working_trojan.txt").exists())
+            run({"trojan": bad, "vless": ok}, True, False)
+            check("stale per-protocol file removed", not (alive / "working_trojan.txt").exists()
+                  and (alive / "working_vless.txt").exists())
+            run({"trojan": bad, "vless": bad}, True, False)
+            check("zero results keep old files", (alive / "working_vless.txt").exists()
+                  and (alive / "working.txt").stat().st_size > 0)
+            (alive / "enriched.txt").write_text("old\n", encoding="utf-8")
+            run({"trojan": dead, "vless": dead}, False, True)
+            check("all-dead run keeps enriched.txt",
+                  (alive / "enriched.txt").read_text(encoding="utf-8") == "old\n")
+    finally:
+        globals().update(saved)
+        SUMMARY.clear()
+        SUMMARY.update(saved_summary)
 def run_self_test() -> int:
     failures = []
     def check(name, cond):
@@ -2373,9 +2417,6 @@ def run_self_test() -> int:
     check("speed gate pass", gate(SpeedResult(500, SPEED_TEST_BYTES, 1.2, True)))
     check("speed gate incomplete fail", not gate(SpeedResult(10, 40000, 3.0, False)))
     check("speed gate late fail", not gate(SpeedResult(40, SPEED_TEST_BYTES, 3.4, True)))
-    check("registrable domain", _registrable_domain("www.gstatic.com") == "gstatic.com")
-    check("endpoint org diversity", len(set(_ENDPOINT_ORGS)) >= 2)
-    check("socks5 present", socks5_connect is not None)
     for link in ("socks5://66.42.224.229:41679", "socks4://139.255.94.123:57853",
                  "http://157.10.97.101:8181", "https://84.17.47.149:9002"):
         q = parse_config(link)
@@ -2407,6 +2448,9 @@ def run_self_test() -> int:
     check("canonical protocol socks4", canonical_protocol_name("socks4a") == "socks4")
     check("canonical protocol unknown", canonical_protocol_name("weird!!") == "weird")
     check("canonical protocol empty", canonical_protocol_name("") == "other")
+    _self_test_endpoints(check)
+    _self_test_inputs(check)
+    _self_test_publishing(check)
     print("self-test: " + ("OK" if not failures else "FAILED " + ", ".join(failures)))
     return 0 if not failures else 1
 def build_arg_parser() -> argparse.ArgumentParser:
