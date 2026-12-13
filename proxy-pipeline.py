@@ -94,10 +94,10 @@ def _registrable_domain(host: str) -> str:
 _ENDPOINT_ORGS = [_registrable_domain(urlsplit(u).hostname or "") for u, _, _ in TEST_ENDPOINTS]
 # Single 300 KB probe; PASS = full payload within the wall-clock budget.
 SPEED_TEST_BYTES = 300_000
-SPEED_DEADLINE = 2.0 # 2 sec
+SPEED_DEADLINE = 3.0 # 3 sec
 SPEED_READ_TIMEOUT = 1.0
 SPEED_CHUNK = 8192
-SPEED_URL = "https://speed.cloudflare.com/__down?bytes=100000"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=300000"
 TRACE_URL = os.environ.get("TRACE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
 GEO_FALLBACK_URLS = ["https://ipinfo.io/country", "https://api.country.is/"]
 GEO_TIMEOUT = 2
