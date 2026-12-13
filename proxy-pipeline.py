@@ -89,11 +89,11 @@ ENDPOINT_CONFIRM_ENDPOINTS = 1  # how many links must pass
 ENDPOINT_BUDGET = 10.0
 TEST_WORKERS = 40
 # Single 200 KB probe; PASS = full payload within the wall-clock budget.
-SPEED_TEST_BYTES = 200_000
+SPEED_TEST_BYTES = 300_000
 SPEED_DEADLINE = 3.0
 SPEED_READ_TIMEOUT = 1.0
 SPEED_CHUNK = 8192
-SPEED_URL = "https://speed.cloudflare.com/__down?bytes=200000"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=300000"
 TRACE_URL = os.environ.get("TRACE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
 GEO_FALLBACK_URLS = ["https://ipinfo.io/country", "https://api.country.is/"]
 GEO_TIMEOUT = 2
