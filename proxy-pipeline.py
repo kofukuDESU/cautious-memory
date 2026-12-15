@@ -1835,7 +1835,7 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
         ok, content = results.get(url, (False, "not fetched"))
         if not ok:
             failures.append((url, content))
-            log(f"[Step 1]   FAILED source={_uri_id(url)}: {content}")
+            log(f"[Step 1]   FAILED source={_uri_id(url)} url={url}: {content}")
             continue
         extracted = extract_configs(normalize_to_text(content))
         log(f"[Step 1]   {len(extracted):5d} configs  source={_uri_id(url)}")
@@ -1856,7 +1856,7 @@ def run_source_fetch() -> list[tuple[str, dict]] | None:
         fail_log = LOG_DIR / "failed.txt"
         with fail_log.open("w", encoding="utf-8", newline="\n") as f:
             for i, (url, err) in enumerate(failures, 1):
-                f.write(f"[{i}] source={_uri_id(url)}\nERROR: {err}\n{'-' * 80}\n")
+                f.write(f"[{i}] source={_uri_id(url)}\nURL: {url}\nERROR: {err}\n{'-' * 80}\n")
         log(f"[Step 1] Saved failure log: {fail_log}")
     SUMMARY["source"] = {"urls": len(urls), "failed_urls": len(failures), "raw": len(raw_uris),
                          "unique": len(unique), "skipped": dict(skipped)}
