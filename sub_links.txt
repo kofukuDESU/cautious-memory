@@ -43,7 +43,14 @@ https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/ir
 https://raw.githubusercontent.com/MahanKenway/Freedom-V2Ray/main/configs/mix.txt
 https://raw.githubusercontent.com/arg9244/V2R-Subs/HEAD/subs/1000/008.txt
 https://raw.githubusercontent.com/ninjastrikers/Nexus-nodes/main/configs/all.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS_mobile.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt
+https://raw.githubusercontent.com/HnCgs/HomayounConfigs/refs/heads/main/configs.txt
+
 # http,https,socks5
 https://raw.githubusercontent.com/proxifly/free-proxy-list/refs/heads/main/proxies/all/data.txt
 https://raw.githubusercontent.com/monosans/proxy-list/refs/heads/main/proxies/all.txt
 https://raw.githubusercontent.com/iplocate/free-proxy-list/refs/heads/main/all-proxies.txt
+https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/refs/heads/main/proxy_files/http_proxies.txt
+https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/refs/heads/main/proxy_files/socks4_proxies.txt
+https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/refs/heads/main/proxy_files/socks5_proxies.txt
